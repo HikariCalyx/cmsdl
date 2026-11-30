@@ -84,6 +84,9 @@ If the download was interrupted, you can rerun and it will continue to download.
 Any command that lists a region also accepts `cms_cw` instead of `cms`, including `--upgrade-path-check` below.
 
 ### TMS
+- `tms_qa` uses the same commands and behavior as `tms`, but fetches the QA
+  manifest from `productInfo_qa.json`.
+
 - Get latest TMS client:
 ```bash
 ./cmsdl tms --check

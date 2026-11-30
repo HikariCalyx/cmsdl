@@ -200,7 +200,7 @@ pub fn show_maintenance(
     match region {
         Region::Cms => show_cms_maintenance(agent, json, discord, maint_id),
         Region::CmsCw => show_cms_cw_maintenance(agent, json, discord, maint_id),
-        Region::Tms => show_tms_maintenance(agent, json, discord, maint_id),
+        Region::Tms | Region::TmsQa => show_tms_maintenance(agent, json, discord, maint_id),
         Region::Manual => bail!("--maintenance is not supported for region 'manual'"),
     }
 }
@@ -216,7 +216,7 @@ pub fn fetch_for_gui(agent: &ureq::Agent, region: Region, maint_id: Option<u64>)
     let result = match region {
         Region::Cms => fetch_cms_for_gui(agent, maint_id),
         Region::CmsCw => fetch_cms_cw_for_gui(agent, maint_id),
-        Region::Tms => fetch_tms_for_gui(agent, maint_id),
+        Region::Tms | Region::TmsQa => fetch_tms_for_gui(agent, maint_id),
         Region::Manual => return None,
     };
     result.ok()

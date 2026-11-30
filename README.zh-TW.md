@@ -84,6 +84,8 @@
 任何需要指定大區的指令都可以用 `cms_cw` 替代 `cms`，包括下方的升級路徑檢查。
 
 ### 台服 (新楓之谷)
+- `tms_qa` 與 `tms` 使用相同的指令和行為，但會從 `productInfo_qa.json` 取得 QA 清單。
+
 - 檢查最新的TMS客戶端：
 ```bash
 ./cmsdl tms --check

@@ -50,8 +50,8 @@ pub struct Cli {
     /// Check whether the incremental patches needed to reach a target version
     /// are smaller than downloading the target version's full client.
     ///
-    /// Supported for `cms`, `cms_cw`, and `tms`. Pass a target version
-    /// (`0.0.0.22`-style for CMS, an integer like `285` for TMS) or `latest`,
+    /// Supported for `cms`, `cms_cw`, `tms`, and `tms_qa`. Pass a target version
+    /// (`0.0.0.22`-style for CMS, an integer like `285` for TMS/TMS QA) or `latest`,
     /// followed by the client directory.
     ///
     /// Exit codes: 0 = patch is same size or smaller, 1 = no applicable patch,
@@ -68,7 +68,7 @@ pub struct Cli {
     /// Close the graphical window automatically once the operation finishes.
     ///
     /// Applies to the GUI patcher (`cms --patch <version> <dir>`) and the GUI
-    /// downloader (`cms --download <dir>` / `tms --download <dir>`); ignored
+    /// downloader (`cms --download <dir>` / `tms[_qa] --download <dir>`); ignored
     /// when `--no-gui` is set. On a patch launch failure or a download failure
     /// the window stays open so the error remains visible.
     #[arg(long, alias = "close-after-patching", alias = "close-after-downloading")]
@@ -77,7 +77,7 @@ pub struct Cli {
     /// Do not show the graphical window; use console output only.
     ///
     /// With `cms --patch <version> <dir>`: patch in the console instead of the
-    /// GUI. With `cms --download <dir>` / `tms --download <dir>`: download in
+    /// GUI. With `cms --download <dir>` / `tms[_qa] --download <dir>`: download in
     /// the console instead of the GUI. With `cms --create-shortcut`: the created
     /// shortcut launches the patcher in console mode (the `--no-gui` flag is
     /// embedded in it). On non-Windows platforms the GUI is never shown
@@ -93,7 +93,7 @@ pub struct Cli {
     ///
     /// With `--download`: runs after fetching the manifest and before downloading,
     /// removing any local files under `mxd/Data` (CMS),
-    /// `mxdclassic/Maplestory_Classic_Data` (CMS CW), or `Data` (TMS) that
+    /// `mxdclassic/Maplestory_Classic_Data` (CMS CW), or `Data` (TMS/TMS QA) that
     /// are absent from the manifest.
     ///
     /// With `--patch latest`: runs after patching completes, removing stray files
@@ -126,7 +126,7 @@ pub struct Cli {
     #[arg(long)]
     pub lrhook: bool,
 
-    /// Apply a local `.patch` file directly to the client directory (TMS only).
+    /// Apply a local `.patch` file directly to the client directory (TMS/TMS QA only).
     ///
     /// Pass the path to a `.patch` file; the client directory is given as
     /// the positional argument.  No version detection or download is performed.
@@ -264,6 +264,9 @@ pub enum Region {
     CmsCw,
     /// Taiwan and SARs region, officially known as 新楓之谷 in Chinese.
     Tms,
+    /// TMS QA environment, using its alternate product manifest.
+    #[value(name = "tms_qa")]
+    TmsQa,
     /// Manual single-file download from a signed CMS CDN URL.
     Manual,
 }
@@ -274,6 +277,7 @@ impl std::fmt::Display for Region {
             Region::Cms => "CMS",
             Region::CmsCw => "CMS_CW",
             Region::Tms => "TMS",
+            Region::TmsQa => "TMS_QA",
             Region::Manual => "manual",
         };
         f.write_str(code)
@@ -282,14 +286,23 @@ impl std::fmt::Display for Region {
 
 impl Region {
     /// Lowercase region token as accepted on the command line
-    /// (e.g. `cms`, `cms_cw`, `tms`, `manual`).
+    /// (e.g. `cms`, `cms_cw`, `tms`, `tms_qa`, `manual`).
     pub fn code(self) -> &'static str {
         match self {
             Region::Cms => "cms",
             Region::CmsCw => "cms_cw",
             Region::Tms => "tms",
+            Region::TmsQa => "tms_qa",
             Region::Manual => "manual",
         }
+    }
+
+    pub fn is_tms(self) -> bool {
+        matches!(self, Region::Tms | Region::TmsQa)
+    }
+
+    pub fn is_tms_qa(self) -> bool {
+        self == Region::TmsQa
     }
 }
 
@@ -364,17 +377,21 @@ impl Cli {
         } else if self.get_bit_torrent {
             Action::GetBitTorrent(self.output.as_deref().map(sanitize_path))
         } else if let Some(path) = &self.create_shortcut {
-            if self.region == Region::Tms {
+            if self.region.is_tms() {
                 anyhow::bail!(
-                    "--create-shortcut is not supported for region 'tms'; \
-                     shortcut creation is only available for 'cms' (or 'cms_cw')"
+                    "--create-shortcut is not supported for region '{}'; \
+                     shortcut creation is only available for 'cms' (or 'cms_cw')",
+                    self.region.code()
                 );
             }
             Action::CreateShortcut(sanitize_path(path))
         } else if let Some(version) = &self.upgrade_path_check {
-            if !matches!(self.region, Region::Cms | Region::CmsCw | Region::Tms) {
+            if !matches!(
+                self.region,
+                Region::Cms | Region::CmsCw | Region::Tms | Region::TmsQa
+            ) {
                 anyhow::bail!(
-                    "--upgrade-path-check is only supported for region 'cms', 'cms_cw', or 'tms'"
+                    "--upgrade-path-check is only supported for region 'cms', 'cms_cw', 'tms', or 'tms_qa'"
                 );
             }
             let target = self.patch_target.as_deref().ok_or_else(|| {
@@ -435,7 +452,7 @@ impl Cli {
             if self.region == Region::Manual {
                 anyhow::bail!(
                     "--maintenance is not supported for region 'manual'; \
-                     use `cmsdl cms --maintenance`, `cmsdl cms_cw --maintenance`, or `cmsdl tms --maintenance`"
+                     use `cmsdl cms --maintenance`, `cmsdl cms_cw --maintenance`, or `cmsdl tms[_qa] --maintenance`"
                 );
             }
             Action::Maintenance {
@@ -445,7 +462,7 @@ impl Cli {
             let target_dir = self.patch_target.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "--patch-file requires a client directory, e.g. \
-                     `cmsdl tms --patch-file /path/to/file.patch /path/to/client`"
+                     `cmsdl tms[_qa] --patch-file /path/to/file.patch /path/to/client`"
                 )
             })?;
             Action::PatchFile {
@@ -487,4 +504,16 @@ fn sanitize_path(path: &Path) -> PathBuf {
 fn is_bare_drive_spec(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Region};
+    use clap::Parser;
+
+    #[test]
+    fn parses_tms_qa_region() {
+        let cli = Cli::try_parse_from(["cmsdl", "tms_qa", "--check"]).unwrap();
+        assert_eq!(cli.region, Region::TmsQa);
+    }
 }

@@ -855,6 +855,7 @@ pub fn apply_patches(
     allow_insecure: bool,
     proxy: Option<&str>,
     purge_wz_files: bool,
+    qa: bool,
 ) -> Result<PatchOutcome> {
     // Prevent the system from sleeping.
     let _awake = crate::keep_awake::KeepAwake::new();
@@ -874,7 +875,7 @@ pub fn apply_patches(
         .build();
 
     let target_version: i16 = if max_version.eq_ignore_ascii_case("latest") {
-        let v = get_latest_version(&agent)?;
+        let v = get_latest_version(&agent, qa)?;
         plog!("latest TMS version: {}", v);
         v
     } else {
@@ -1037,7 +1038,7 @@ pub fn apply_patches(
         plog!("\nrepairing {} corrupted file(s) from the full client...",
             all_corrupted.len());
         let still_failed = repair_corrupted_files(
-            target_dir, &all_corrupted, allow_insecure, proxy,
+            target_dir, &all_corrupted, allow_insecure, proxy, qa,
         )?;
         if !still_failed.is_empty() {
             plog!("{} file(s) still could not be repaired:", still_failed.len());
@@ -1122,8 +1123,8 @@ pub fn apply_patch_file(
 
 /// Get the latest version number by downloading Base.wz from the TMS product
 /// manifest and reading its version with miniwzlib.
-pub(crate) fn get_latest_version(agent: &ureq::Agent) -> Result<i16> {
-    let info = crate::tms::get_product_info(agent)
+pub(crate) fn get_latest_version(agent: &ureq::Agent, qa: bool) -> Result<i16> {
+    let info = crate::tms::get_product_info(agent, qa)
         .context("failed to fetch TMS product manifest")?;
 
     // Find Base.wz in the file list.
@@ -2867,13 +2868,14 @@ fn repair_corrupted_files(
     corrupted: &[String],
     allow_insecure: bool,
     proxy: Option<&str>,
+    qa: bool,
 ) -> Result<Vec<String>> {
     let agent = crate::net::agent_builder(allow_insecure, proxy)
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
         .build();
 
-    let info = crate::tms::get_product_info(&agent)
+    let info = crate::tms::get_product_info(&agent, qa)
         .context("failed to fetch TMS product manifest for repair")?;
 
     let base_path = info.execution_path.rfind('/')

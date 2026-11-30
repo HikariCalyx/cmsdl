@@ -84,6 +84,8 @@
 任何需要指定大区的命令都可以用 `cms_cw` 替代 `cms`，包括下方的升级路径检查。
 
 ### 台服 (新枫之谷)
+- `tms_qa` 与 `tms` 使用相同的命令和行为，但会从 `productInfo_qa.json` 获取 QA 清单。
+
 - 检查最新的TMS客户端：
 ```bash
 ./cmsdl tms --check

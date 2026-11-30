@@ -537,11 +537,11 @@ pub fn run_gui_patch(
     // Validate the client directory before showing anything. (Done before
     // hiding the console so an invalid-path error is still visible when run
     // from a terminal.)
-    let is_tms = region == Region::Tms;
+    let is_tms = region.is_tms();
     let data_dir = match region {
         Region::Cms => "mxd",
         Region::CmsCw => "mxdclassic",
-        Region::Tms => "Data",
+        Region::Tms | Region::TmsQa => "Data",
         _ => "mxd",
     };
     if !target.join(data_dir).is_dir() {
@@ -564,7 +564,7 @@ pub fn run_gui_patch(
         let region_str = match region {
             Region::Cms => "cms",
             Region::CmsCw => "cms_cw",
-            Region::Tms => "tms",
+            Region::Tms | Region::TmsQa => "tms",
             _ => "",
         };
         if let Ok(mut m) = ui.lock() {
@@ -634,7 +634,7 @@ pub fn run_gui_patch(
             // The patch server could not be reached, but the installed client
             // may still be playable, so offer to launch it as requested. TMS
             // patching does not launch the game.
-            if launch_after && region != Region::Tms && is_network_connect_error(e) {
+            if launch_after && !region.is_tms() && is_network_connect_error(e) {
                 offer_launch_anyway(&target_buf, region, lrhook, &window_closed_thread);
             }
         } else if let Ok(mut m) = ui_for_result.lock() {
@@ -670,7 +670,7 @@ fn run_patch_flow(
     window_closed: &AtomicBool,
 ) -> Result<()> {
     crate::plog!("[gui-debug] run_patch_flow entered, region={}", region);
-    if region == Region::Tms {
+    if region.is_tms() {
         crate::plog!("[gui-debug] entering TMS patch path");
         // TMS: use tms_patch. Progress reporting (scanning, installing,
         // download/apply/repair progress) is handled inside apply_patches.
@@ -678,7 +678,12 @@ fn run_patch_flow(
         // thread can set exit_code=0 before the window closes.
         use crate::tms_patch::PatchOutcome as TmsPatchOutcome;
         let outcome = crate::tms_patch::apply_patches(
-            target, version, allow_insecure, proxy, purge_wz_files,
+            target,
+            version,
+            allow_insecure,
+            proxy,
+            purge_wz_files,
+            region.is_tms_qa(),
         )?;
         // A minor-patch executable hotfix counts as an update: it should end on
         // "Update complete" (and close with --close-after-finishing), not the

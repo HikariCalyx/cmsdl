@@ -51,7 +51,7 @@ where
 }
 
 /// The accepted region names (canonical lower-case forms used by clap).
-const REGION_NAMES: [&str; 4] = ["cms", "cms_cw", "tms", "manual"];
+const REGION_NAMES: [&str; 5] = ["cms", "cms_cw", "tms", "tms_qa", "manual"];
 
 /// Lower-case the region token in a raw argument list.
 ///

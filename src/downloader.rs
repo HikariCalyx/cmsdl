@@ -197,12 +197,13 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
                 );
             }
         }
-        Region::Tms => {
+        region @ (Region::Tms | Region::TmsQa) => {
+            let qa = region.is_tms_qa();
             if json {
-                match tms::get_product_info_summary(allow_insecure, proxy) {
+                match tms::get_product_info_summary(allow_insecure, proxy, qa) {
                     Ok(info) => {
                         let output = serde_json::json!({
-                            "region": "tms",
+                            "region": region.code(),
                             "build": 0,
                             "version": info.version,
                             "files": info.file_count,
@@ -213,7 +214,7 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
                     Err(_) => println!("{{}}"),
                 }
             } else if verbose || filter.is_some() {
-                let (info, entries) = tms::get_product_info_full(allow_insecure, proxy)?;
+                let (info, entries) = tms::get_product_info_full(allow_insecure, proxy, qa)?;
                 let (show_count, show_size) = filtered_totals(&entries, filter, info.file_count, info.total_size);
                 println!("  product:    {}", info.product_name);
                 println!("  version:    {}", info.version);
@@ -228,7 +229,7 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
                     print_matching_files(&entries, filter);
                 }
             } else {
-                let info = tms::get_product_info_summary(allow_insecure, proxy)?;
+                let info = tms::get_product_info_summary(allow_insecure, proxy, qa)?;
                 println!("  product:    {}", info.product_name);
                 println!("  version:    {}", info.version);
                 println!("  files:      {}", info.file_count);
@@ -318,7 +319,9 @@ pub fn download(
     // Use the graphical downloader on Windows unless suppressed. The GUI shows
     // a progress window and downloads on a background thread; on non-Windows
     // platforms (or with --no-gui) the console downloader is used instead.
-    let use_gui = cfg!(windows) && !no_gui && matches!(region, Region::Cms | Region::CmsCw | Region::Tms);
+    let use_gui = cfg!(windows)
+        && !no_gui
+        && matches!(region, Region::Cms | Region::CmsCw | Region::Tms | Region::TmsQa);
     if use_gui {
         return crate::gui_downloader::run_gui_download(
             region,
@@ -378,7 +381,15 @@ pub(crate) fn run_download_core(
     match region {
         Region::Cms => cms::download_client(path, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)?,
         Region::CmsCw => cms_cw::download_client(path, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)?,
-        Region::Tms => tms::download_client(path, wz_only, filter, allow_insecure, proxy, purge_wz_files)?,
+        region @ (Region::Tms | Region::TmsQa) => tms::download_client(
+            path,
+            wz_only,
+            filter,
+            allow_insecure,
+            proxy,
+            purge_wz_files,
+            region.is_tms_qa(),
+        )?,
         Region::Manual => {
             bail!("--download with 'manual' requires a URL; use `cmsdl manual --download <url> <dir>`")
         }
@@ -392,7 +403,7 @@ pub(crate) fn run_download_core(
 
 /// Download the BitTorrent file for the latest version of the given region.
 ///
-/// Only the TMS region publishes a torrent file.
+/// Only the TMS and TMS QA regions publish a torrent file.
 pub fn get_bit_torrent(
     region: Region,
     output: Option<&Path>,
@@ -400,9 +411,9 @@ pub fn get_bit_torrent(
     proxy: Option<&str>,
 ) -> Result<()> {
     match region {
-        Region::Tms => {
+        region @ (Region::Tms | Region::TmsQa) => {
             println!("cmsdl {VERSION}: fetching torrent file for region '{region}'.");
-            tms::download_torrent(output, allow_insecure, proxy)?;
+            tms::download_torrent(output, allow_insecure, proxy, region.is_tms_qa())?;
         }
         Region::Cms | Region::CmsCw => {
             bail!("region '{region}' does not publish a BitTorrent file");
@@ -503,7 +514,7 @@ pub fn patch_list(
                 println!("{} patch(es) total.", patches.len());
             }
         }
-        Region::Tms => {
+        Region::Tms | Region::TmsQa => {
             bail!("region '{region}' does not publish patch metadata");
         }
         Region::Manual => {
@@ -541,7 +552,7 @@ pub fn patch_apply(
         Region::CmsCw => {
             patch_apply_cms_cw(target, version, launch_after, allow_insecure, proxy, purge_wz_files, no_gui, close_after_finishing, keep_old_wz_files, region, maint_id)?;
         }
-        Region::Tms => {
+        region @ (Region::Tms | Region::TmsQa) => {
             patch_apply_tms(target, version, launch_after, allow_insecure, proxy, purge_wz_files, no_gui, close_after_finishing, region, maint_id)?;
         }
         Region::Manual => {
@@ -559,8 +570,8 @@ pub fn patch_file(
     target_dir: &Path,
     purge_wz_files: bool,
 ) -> Result<()> {
-    if region != Region::Tms {
-        bail!("--patch-file is only supported for region 'tms'");
+    if !region.is_tms() {
+        bail!("--patch-file is only supported for regions 'tms' and 'tms_qa'");
     }
     println!(
         "cmsdl {VERSION}: applying patch file '{}' to '{}'.",
@@ -730,7 +741,7 @@ fn patch_apply_tms(
         );
         // Clean up any leftover repair sentinel too.
         let _ = std::fs::remove_file(target.join("Data/.incomplete"));
-        download(Region::Tms, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
         return Ok(());
     }
 
@@ -746,7 +757,7 @@ fn patch_apply_tms(
         );
         // Remove the sentinel now so the full download won't trip over it.
         let _ = std::fs::remove_file(&repair_sentinel);
-        download(Region::Tms, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
         return Ok(());
     }
 
@@ -764,7 +775,14 @@ fn patch_apply_tms(
         "cmsdl {VERSION}: patching region '{region}' client at '{}' up to '{version}'.",
         target.display()
     );
-    let outcome = crate::tms_patch::apply_patches(target, version, allow_insecure, proxy, purge_wz_files)?;
+    let outcome = crate::tms_patch::apply_patches(
+        target,
+        version,
+        allow_insecure,
+        proxy,
+        purge_wz_files,
+        region.is_tms_qa(),
+    )?;
     if matches!(outcome, crate::tms_patch::PatchOutcome::Updated) {
         crate::nxoverlay::clear_nxoverlay();
     }
@@ -793,7 +811,9 @@ pub fn create_shortcut(region: Region, target_path: &Path, lrhook: bool, no_gui:
     match region {
         Region::Cms => cms::create_shortcut(target_path, lrhook, no_gui, close_after_finishing)?,
         Region::CmsCw => cms_cw::create_shortcut(target_path, lrhook, no_gui, close_after_finishing)?,
-        Region::Tms => bail!("region '{region}' does not support shortcut creation"),
+        Region::Tms | Region::TmsQa => {
+            bail!("region '{region}' does not support shortcut creation")
+        }
         Region::Manual => bail!("--create-shortcut is not supported for 'manual'"),
     }
     Ok(())

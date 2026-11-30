@@ -42,6 +42,27 @@ const RESUME_BACKOFF: Duration = Duration::from_millis(500);
 /// URL of the TMS product manifest.
 const PRODUCT_INFO_URL: &str =
     "https://maplestory-download.beanfun.com/maplestory/productInfo.json";
+const PRODUCT_INFO_QA_URL: &str =
+    "http://maplestory-download.beanfun.com/maplestory/productInfo_qa.json";
+
+fn product_info_url(qa: bool) -> &'static str {
+    if qa {
+        PRODUCT_INFO_QA_URL
+    } else {
+        PRODUCT_INFO_URL
+    }
+}
+
+#[cfg(test)]
+mod product_info_url_tests {
+    use super::{product_info_url, PRODUCT_INFO_QA_URL, PRODUCT_INFO_URL};
+
+    #[test]
+    fn selects_manifest_for_tms_environment() {
+        assert_eq!(product_info_url(false), PRODUCT_INFO_URL);
+        assert_eq!(product_info_url(true), PRODUCT_INFO_QA_URL);
+    }
+}
 
 /// The product manifest published by the Taiwan launcher.
 #[derive(Debug, Clone, Deserialize)]
@@ -95,23 +116,31 @@ pub struct ProductSummary {
 }
 
 /// Fetch and parse the product manifest.
-pub fn get_product_info(agent: &ureq::Agent) -> Result<ProductInfo> {
+pub fn get_product_info(agent: &ureq::Agent, qa: bool) -> Result<ProductInfo> {
     let bytes =
-        http_get_bytes(agent, PRODUCT_INFO_URL).context("failed to fetch productInfo.json")?;
-    serde_json::from_slice(&bytes).context("failed to parse productInfo.json")
+        http_get_bytes(agent, product_info_url(qa)).context("failed to fetch TMS product manifest")?;
+    serde_json::from_slice(&bytes).context("failed to parse TMS product manifest")
 }
 
 /// Fetch the product manifest and summarize it.
-pub fn get_product_info_summary(allow_insecure: bool, proxy: Option<&str>) -> Result<ProductSummary> {
-    let (summary, _) = get_product_info_full(allow_insecure, proxy)?;
+pub fn get_product_info_summary(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    qa: bool,
+) -> Result<ProductSummary> {
+    let (summary, _) = get_product_info_full(allow_insecure, proxy, qa)?;
     Ok(summary)
 }
 
 /// Fetch the product manifest and return both the summary and the list of
 /// `(forward-slash path, size)` pairs for every file entry.
-pub fn get_product_info_full(allow_insecure: bool, proxy: Option<&str>) -> Result<(ProductSummary, Vec<(String, u64)>)> {
+pub fn get_product_info_full(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    qa: bool,
+) -> Result<(ProductSummary, Vec<(String, u64)>)> {
     let agent = crate::net::agent(allow_insecure, proxy);
-    let info = get_product_info(&agent)?;
+    let info = get_product_info(&agent, qa)?;
     let total_size = info.files.iter().map(|f| f.size_in_bytes).sum();
     let entries = info.files.iter().map(|f| (f.path.clone(), f.size_in_bytes)).collect();
     let summary = ProductSummary {
@@ -151,9 +180,14 @@ fn resolve_torrent_output(output: Option<&Path>, default_name: &str) -> PathBuf 
 /// The torrent is served at `<baseUrl>torrent/<productId>_<version>.torrent`.
 /// When `output` is omitted the file is written under its own name in the
 /// current directory.
-pub fn download_torrent(output: Option<&Path>, allow_insecure: bool, proxy: Option<&str>) -> Result<()> {
+pub fn download_torrent(
+    output: Option<&Path>,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    qa: bool,
+) -> Result<()> {
     let agent = crate::net::agent(allow_insecure, proxy);
-    let info = get_product_info(&agent)?;
+    let info = get_product_info(&agent, qa)?;
     let url = torrent_url(&info.base_url, &info.product_id, &info.version);
     let default_name = torrent_file_name(&info.product_id, &info.version);
     let dest = resolve_torrent_output(output, &default_name);
@@ -406,6 +440,7 @@ pub fn download_client(
     allow_insecure: bool,
     proxy: Option<&str>,
     purge_wz_files: bool,
+    qa: bool,
 ) -> Result<()> {
     // A shared HTTP agent with a read timeout, so a connection that stops
     // delivering data surfaces as an error (instead of hanging forever) and can
@@ -416,7 +451,7 @@ pub fn download_client(
         .timeout_connect(CONNECT_TIMEOUT)
         .build();
 
-    let info = get_product_info(&agent)?;
+    let info = get_product_info(&agent, qa)?;
     println!(
         "latest version: {} ({}); declared install size: {:.2} GB. starting download.",
         info.version,

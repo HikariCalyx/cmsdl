@@ -68,9 +68,16 @@ pub fn run(
         Region::CmsCw => cms::with_config(cms_cw::CW_CONFIG, || {
             run_inner(region, version, target_dir, allow_insecure, proxy, verbose)
         }),
-        Region::Tms => run_tms(version, target_dir, allow_insecure, proxy, verbose),
+        region @ (Region::Tms | Region::TmsQa) => run_tms(
+            version,
+            target_dir,
+            allow_insecure,
+            proxy,
+            verbose,
+            region.is_tms_qa(),
+        ),
         Region::Manual => {
-            bail!("--upgrade-path-check is only supported for region 'cms', 'cms_cw', or 'tms'")
+            bail!("--upgrade-path-check is only supported for region 'cms', 'cms_cw', 'tms', or 'tms_qa'")
         }
     }
 }
@@ -354,6 +361,7 @@ fn run_tms(
     allow_insecure: bool,
     proxy: Option<&str>,
     verbose: bool,
+    qa: bool,
 ) -> Result<i32> {
     // ── 1. Current client version (Data/Base/Base.wz) ─────────────────────
     let current = match read_tms_base_version(target_dir) {
@@ -371,7 +379,7 @@ fn run_tms(
 
     // ── 2. Target version ─────────────────────────────────────────────────
     let target: i16 = if check_client {
-        match retry(NETWORK_RETRIES, || tms_patch::get_latest_version(&agent)) {
+        match retry(NETWORK_RETRIES, || tms_patch::get_latest_version(&agent, qa)) {
             Ok(v) => v,
             Err(e) => {
                 debug_net("resolving the latest TMS version", &e);
@@ -441,7 +449,7 @@ fn run_tms(
     let mut minor: Option<u64> = None;
 
     if check_client {
-        let info = match retry(NETWORK_RETRIES, || tms::get_product_info(&agent)) {
+        let info = match retry(NETWORK_RETRIES, || tms::get_product_info(&agent, qa)) {
             Ok(i) => i,
             Err(e) => {
                 debug_net("fetching the TMS product manifest", &e);

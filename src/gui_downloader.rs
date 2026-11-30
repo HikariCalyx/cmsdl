@@ -335,7 +335,7 @@ pub fn run_gui_download(
         let region_str = match region {
             Region::Cms => "cms",
             Region::CmsCw => "cms_cw",
-            Region::Tms => "tms",
+            Region::Tms | Region::TmsQa => "tms",
             _ => "",
         };
         if let Ok(mut m) = ui.lock() {
