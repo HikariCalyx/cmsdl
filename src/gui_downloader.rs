@@ -319,7 +319,7 @@ pub fn run_gui_download(
     filter: Option<&FileFilter>,
     allow_insecure: bool,
     proxy: Option<&str>,
-    build: Option<u32>,
+    build: Option<crate::cms::BuildSelection>,
     purge_wz_files: bool,
     close_after_finishing: bool,
     maint_id: Option<u64>,

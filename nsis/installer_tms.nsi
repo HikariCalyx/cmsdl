@@ -16,7 +16,7 @@ Unicode true
 !include "FileFunc.nsh"
 
 ; Version
-!define VERSION "6.283.1.0"
+!define VERSION "6.0.3.0"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client

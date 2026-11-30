@@ -62,14 +62,14 @@ pub(crate) const CW_CONFIG: crate::cms::CmsConfig = crate::cms::CmsConfig {
 use crate::filter::FileFilter;
 
 /// Download and parse the client file list summary (CW endpoints).
-pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<u32>) -> anyhow::Result<crate::cms::ClientFileList> {
+pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<crate::cms::ClientFileList> {
     crate::cms::with_config(CW_CONFIG, || {
         crate::cms::get_client_file_list_info(allow_insecure, proxy, build)
     })
 }
 
 /// Download and parse the full client file list (CW endpoints).
-pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<u32>) -> anyhow::Result<(crate::cms::ClientFileList, Vec<(String, u64)>)> {
+pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<(crate::cms::ClientFileList, Vec<(String, u64)>)> {
     crate::cms::with_config(CW_CONFIG, || {
         crate::cms::get_client_file_list_full(allow_insecure, proxy, build)
     })
@@ -83,7 +83,7 @@ pub fn list_builds_since(allow_insecure: bool, proxy: Option<&str>, since: u32) 
 }
 
 /// Download client files for the CW region.
-pub fn download_client(target_dir: &Path, wz_only: bool, filter: Option<&FileFilter>, allow_insecure: bool, proxy: Option<&str>, build: Option<u32>, purge_wz_files: bool) -> anyhow::Result<()> {
+pub fn download_client(target_dir: &Path, wz_only: bool, filter: Option<&FileFilter>, allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>, purge_wz_files: bool) -> anyhow::Result<()> {
     crate::cms::with_config(CW_CONFIG, || {
         crate::cms::download_client(target_dir, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)
     })

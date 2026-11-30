@@ -21,7 +21,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// When `json` is set, output is emitted as a single JSON object and all
 /// informational messages are suppressed.  On failure `{}` is printed and the
 /// function returns `Ok(())`.
-pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: bool, allow_insecure: bool, proxy: Option<&str>, build: Option<u32>, build_since: Option<u32>) -> Result<()> {
+pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: bool, allow_insecure: bool, proxy: Option<&str>, build: Option<cms::BuildSelection>, build_since: Option<u32>) -> Result<()> {
     if build.is_some() && region != Region::Cms && region != Region::CmsCw {
         bail!("--build is only supported for region 'cms' (or 'cms_cw')");
     }
@@ -303,7 +303,7 @@ pub fn download(
     filter: Option<&FileFilter>,
     allow_insecure: bool,
     proxy: Option<&str>,
-    build: Option<u32>,
+    build: Option<cms::BuildSelection>,
     purge_wz_files: bool,
     no_gui: bool,
     close_after_finishing: bool,
@@ -357,7 +357,7 @@ pub(crate) fn run_download_core(
     filter: Option<&FileFilter>,
     allow_insecure: bool,
     proxy: Option<&str>,
-    build: Option<u32>,
+    build: Option<cms::BuildSelection>,
     purge_wz_files: bool,
 ) -> Result<()> {
     // Prevent the system from sleeping while downloading.

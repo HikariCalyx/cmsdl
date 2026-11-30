@@ -25,7 +25,7 @@ Unicode true
 !endif
 
 ; Version
-!define VERSION "4.229.6.0"
+!define VERSION "4.0.3.0"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client
@@ -86,18 +86,19 @@ Var RadioLaunchCMSCW
 Var LaunchVariant
 ; Advanced CMS client options (variant page)
 Var CheckAdvOpt
-Var CheckSpecificVer
-Var RadioSpecificBuild
-Var RadioLatest
+Var ComboBuildMode
 Var EditBuildNumber
+Var ComboBuildModeCW
+Var EditBuildNumberCW
 Var CheckNoUninstaller
 Var CheckNoShortcut
 Var AdvOptFlag
-Var SpecificVerFlag
-Var BuildChoiceFlag
+Var BuildMode
+Var BuildModeCW
 Var NoUninstallerFlag
 Var NoShortcutFlag
 Var BuildNumber
+Var BuildNumberCW
 ; Result of the upgrade-path check: "patch", "reinstall" or "abort".
 Var UpgradeAction
 ; Heading prefix (client name + newline) for client-specific dialogs.
@@ -184,13 +185,14 @@ LangString STR_FINISH_LAUNCH_CMS ${LANG_ENGLISH} "Launch MapleStory CN"
 LangString STR_FINISH_LAUNCH_CMS_CW ${LANG_ENGLISH} "Launch MapleStory Classic World CN"
 LangString STR_LAUNCH_PROMPT_CMS_CW ${LANG_ENGLISH} "Installation completed. Would you like to launch MapleStory Classic World CN now?"
 LangString STR_CLOSE_QIHOO_360_TOTAL_SECURITY ${LANG_ENGLISH} "Please close or uninstall 360 Total Security and click Retry. If you do not want to close it or cannot close it, click Abort to exit the installation."
-LangString STR_VARIANT_ADVANCED ${LANG_ENGLISH} "Show advanced options for CMS client"
-LangString STR_VARIANT_SPECIFIC_VER ${LANG_ENGLISH} "Install a specific version of the client"
-LangString STR_VARIANT_SPECIFIC_BUILD ${LANG_ENGLISH} "Specific build number:"
+LangString STR_VARIANT_ADVANCED ${LANG_ENGLISH} "Show advanced options"
+LangString STR_VARIANT_VERSION_DEFAULT ${LANG_ENGLISH} "Default version"
 LangString STR_VARIANT_LATEST ${LANG_ENGLISH} "Latest version"
+LangString STR_VARIANT_VERSION_SPECIFIC ${LANG_ENGLISH} "Specific build number"
 LangString STR_VARIANT_NO_UNINSTALLER ${LANG_ENGLISH} "Do not create uninstaller"
 LangString STR_VARIANT_NO_SHORTCUT ${LANG_ENGLISH} "Do not create shortcut"
-LangString STR_VARIANT_BUILD_INVALID ${LANG_ENGLISH} "Please enter a valid build number (digits only)."
+LangString STR_VARIANT_BUILD_INVALID_CMS ${LANG_ENGLISH} "Please enter a valid build number for MapleStory CN (digits only)."
+LangString STR_VARIANT_BUILD_INVALID_CW ${LANG_ENGLISH} "Please enter a valid build number for MapleStory Classic World CN (digits only)."
 LangString STR_CHECKING_UPGRADE ${LANG_ENGLISH} "Checking if upgrade path is applicable..."
 LangString STR_UPGRADE_NO_PATCH ${LANG_ENGLISH} "No patches cannot be found. Would you like to reinstall the latest version of game? "
 LangString STR_UPGRADE_TOO_LARGE ${LANG_ENGLISH} "Patch files required to latest version are larger than latest client, we recommend a reinstallation. Would you like to reinstall? "
@@ -248,13 +250,14 @@ LangString STR_FINISH_LAUNCH_CMS ${LANG_SIMPCHINESE} "启动冒险岛正式服"
 LangString STR_FINISH_LAUNCH_CMS_CW ${LANG_SIMPCHINESE} "启动冒险岛怀旧服"
 LangString STR_LAUNCH_PROMPT_CMS_CW ${LANG_SIMPCHINESE} "安装完成。您要立即启动冒险岛怀旧服吗？"
 LangString STR_CLOSE_QIHOO_360_TOTAL_SECURITY ${LANG_SIMPCHINESE} "请关闭或卸载 360 安全卫士后，点击重试按钮。若不愿意关闭或无法关闭，可点击中止按钮退出安装。"
-LangString STR_VARIANT_ADVANCED ${LANG_SIMPCHINESE} "为正式服客户端显示高级选项"
-LangString STR_VARIANT_SPECIFIC_VER ${LANG_SIMPCHINESE} "安装指定版本的客户端"
-LangString STR_VARIANT_SPECIFIC_BUILD ${LANG_SIMPCHINESE} "指定构建号："
+LangString STR_VARIANT_ADVANCED ${LANG_SIMPCHINESE} "显示高级选项"
+LangString STR_VARIANT_VERSION_DEFAULT ${LANG_SIMPCHINESE} "默认版本"
 LangString STR_VARIANT_LATEST ${LANG_SIMPCHINESE} "最新版本"
+LangString STR_VARIANT_VERSION_SPECIFIC ${LANG_SIMPCHINESE} "指定构建号"
 LangString STR_VARIANT_NO_UNINSTALLER ${LANG_SIMPCHINESE} "不创建卸载程序"
 LangString STR_VARIANT_NO_SHORTCUT ${LANG_SIMPCHINESE} "不创建快捷方式"
-LangString STR_VARIANT_BUILD_INVALID ${LANG_SIMPCHINESE} "请输入有效的构建号（仅限数字）。"
+LangString STR_VARIANT_BUILD_INVALID_CMS ${LANG_SIMPCHINESE} "请输入有效的冒险岛正式服构建号（仅限数字）。"
+LangString STR_VARIANT_BUILD_INVALID_CW ${LANG_SIMPCHINESE} "请输入有效的冒险岛怀旧服构建号（仅限数字）。"
 LangString STR_CHECKING_UPGRADE ${LANG_SIMPCHINESE} "正在检查升级路径是否可用..."
 LangString STR_UPGRADE_NO_PATCH ${LANG_SIMPCHINESE} "未找到可用的补丁。是否要重新安装最新版本的游戏？"
 LangString STR_UPGRADE_TOO_LARGE ${LANG_SIMPCHINESE} "升级到最新版本所需的补丁文件比最新客户端更大，我们建议重新安装。是否要重新安装？"
@@ -361,7 +364,7 @@ Function .onInit
     MessageBox MB_OK|MB_ICONEXCLAMATION "$(STR_OLD_BUILD_WARNING)" /SD IDOK
   ${EndIf}
 
-  ; Set the automatic build flag used for a full install.
+  ; Set the default build flags used for a full install.
   Call SetDefaultBuildFlag
 
   ; Default game variants: install both.
@@ -369,14 +372,15 @@ Function .onInit
   StrCpy $InstallCMSCW "0"
   StrCpy $LaunchVariant "1"
 
-  ; Advanced CMS client options default to off; "latest version" is the
-  ; default when the specific-version sub-option is enabled.
+  ; Advanced CMS client options default to off; "default version" is the
+  ; build selection used for both variants.
   StrCpy $AdvOptFlag ""
-  StrCpy $SpecificVerFlag ""
-  StrCpy $BuildChoiceFlag ""
+  StrCpy $BuildMode "default"
+  StrCpy $BuildModeCW "default"
   StrCpy $NoUninstallerFlag ""
   StrCpy $NoShortcutFlag ""
   StrCpy $BuildNumber ""
+  StrCpy $BuildNumberCW ""
 FunctionEnd
 
 ; ============================================================================
@@ -409,26 +413,14 @@ Function GetWindowsBuild
 FunctionEnd
 
 ; ============================================================================
-; Helper: automatic build flag for a full install
+; Helper: default build flags for a full install
 ; ============================================================================
 
-; If the current date is on or before December 1, 2026, add --build 1210 (CMS)
-; and --build 1206 (CMS CW) to the download commands (required for specific
-; game build rollouts).
+; Both clients default to the build advertised by the launcher's published
+; initial file list (`--build default`).
 Function SetDefaultBuildFlag
-  ${GetTime} "" "L" $0 $1 $2 $3 $4 $5 $6
-  ; $2 = year (4 digits), $1 = month, $0 = day of month
-  StrCpy $BuildFlag ""
-  StrCpy $BuildFlagCW ""
-  IntCmp $2 2026 yearEq beforeCutoff afterCutoff
-  yearEq:
-    IntCmp $1 12 monthEq beforeCutoff afterCutoff
-  monthEq:
-    IntCmp $0 1 beforeCutoff beforeCutoff afterCutoff
-  beforeCutoff:
-    StrCpy $BuildFlag "--build 1210"
-    StrCpy $BuildFlagCW "--build 1206"
-  afterCutoff:
+  StrCpy $BuildFlag "--build default"
+  StrCpy $BuildFlagCW "--build default"
 FunctionEnd
 
 ; ============================================================================
@@ -565,10 +557,15 @@ variantShow:
   Pop $Dialog
   StrCmp $Dialog "error" variantDone
 
-  ${NSD_CreateCheckbox} 10u 6u 95% 12u "$(STR_VARIANT_CMS)"
+  ; Each variant gets its own version selector (combo box + build number box)
+  ; to the right of its checkbox. The selector is shown once the variant is
+  ; selected; the build number box appears only for "specific build number".
+  ${NSD_CreateCheckbox} 10u 6u 88u 22u "$(STR_VARIANT_CMS)"
   Pop $CheckCMS
-  ${NSD_CreateCheckbox} 10u 22u 95% 12u "$(STR_VARIANT_CMS_CW)"
+  ${NSD_OnClick} $CheckCMS UpdateVariantUI
+  ${NSD_CreateCheckbox} 10u 30u 88u 22u "$(STR_VARIANT_CMS_CW)"
   Pop $CheckCMSCW
+  ${NSD_OnClick} $CheckCMSCW UpdateVariantUI
 
   ; Restore previous variant selection if the user went back.
   StrCmp $InstallCMS "1" 0 +2
@@ -576,57 +573,74 @@ variantShow:
   StrCmp $InstallCMSCW "1" 0 +2
     ${NSD_Check} $CheckCMSCW
 
-  ; Advanced CMS client options are only offered for a fresh install. In
-  ; Update mode these controls are not created, so the checkbox is hidden.
+  ; Version selectors and advanced options are only offered for a fresh
+  ; install. In Update mode these controls are not created.
   ${If} $InstallMode == 1
-    ; --- Advanced CMS client options (revealed by the checkbox below) ---
-    ${NSD_CreateCheckbox} 10u 40u 95% 12u "$(STR_VARIANT_ADVANCED)"
-    Pop $CheckAdvOpt
-    ${NSD_OnClick} $CheckAdvOpt UpdateAdvancedUI
+    ; --- CMS version selector ---
+    ${NSD_CreateDropList} 102u 10u 96u 46u ""
+    Pop $ComboBuildMode
+    ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_VERSION_DEFAULT)"
+    ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_LATEST)"
+    ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_VERSION_SPECIFIC)"
+    ${NSD_OnChange} $ComboBuildMode OnBuildModeChange
 
-    ${NSD_CreateCheckbox} 10u 58u 95% 12u "$(STR_VARIANT_SPECIFIC_VER)"
-    Pop $CheckSpecificVer
-    ${NSD_OnClick} $CheckSpecificVer UpdateAdvancedUI
-
-    ${NSD_CreateRadioButton} 26u 76u 132u 12u "$(STR_VARIANT_SPECIFIC_BUILD)"
-    Pop $RadioSpecificBuild
-    ${NSD_AddStyle} $RadioSpecificBuild ${WS_GROUP}
-    ${NSD_OnClick} $RadioSpecificBuild UpdateAdvancedUI
-
-    ${NSD_CreateText} 164u 76u 72u 12u ""
+    ${NSD_CreateText} 202u 11u 38u 12u ""
     Pop $EditBuildNumber
     ${NSD_OnChange} $EditBuildNumber OnBuildTextChange
 
-    ${NSD_CreateRadioButton} 26u 94u 95% 12u "$(STR_VARIANT_LATEST)"
-    Pop $RadioLatest
-    ${NSD_OnClick} $RadioLatest UpdateAdvancedUI
+    ; --- CMS CW version selector ---
+    ${NSD_CreateDropList} 102u 34u 96u 46u ""
+    Pop $ComboBuildModeCW
+    ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_VERSION_DEFAULT)"
+    ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_LATEST)"
+    ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_VERSION_SPECIFIC)"
+    ${NSD_OnChange} $ComboBuildModeCW OnBuildModeChangeCW
 
-    ${NSD_CreateCheckbox} 10u 112u 95% 12u "$(STR_VARIANT_NO_UNINSTALLER)"
+    ${NSD_CreateText} 202u 35u 38u 12u ""
+    Pop $EditBuildNumberCW
+    ${NSD_OnChange} $EditBuildNumberCW OnBuildTextChangeCW
+
+    ; --- Advanced options (revealed by the checkbox below) ---
+    ${NSD_CreateCheckbox} 10u 58u 95% 12u "$(STR_VARIANT_ADVANCED)"
+    Pop $CheckAdvOpt
+    ${NSD_OnClick} $CheckAdvOpt UpdateVariantUI
+
+    ${NSD_CreateCheckbox} 10u 76u 95% 12u "$(STR_VARIANT_NO_UNINSTALLER)"
     Pop $CheckNoUninstaller
-    ${NSD_OnClick} $CheckNoUninstaller UpdateAdvancedUI
+    ${NSD_OnClick} $CheckNoUninstaller UpdateVariantUI
 
-    ${NSD_CreateCheckbox} 10u 128u 95% 12u "$(STR_VARIANT_NO_SHORTCUT)"
+    ${NSD_CreateCheckbox} 10u 92u 95% 12u "$(STR_VARIANT_NO_SHORTCUT)"
     Pop $CheckNoShortcut
-    ${NSD_OnClick} $CheckNoShortcut UpdateAdvancedUI
+    ${NSD_OnClick} $CheckNoShortcut UpdateVariantUI
 
-    ; Restore previous advanced state if the user went back.
+    ; Restore previous state if the user went back.
     StrCmp $AdvOptFlag "1" 0 +2
       ${NSD_Check} $CheckAdvOpt
-    StrCmp $SpecificVerFlag "1" 0 +2
-      ${NSD_Check} $CheckSpecificVer
-    ${If} $BuildChoiceFlag == "1"
-      ${NSD_Check} $RadioSpecificBuild
-      ${NSD_SetText} $EditBuildNumber "$BuildNumber"
-    ${Else}
-      ${NSD_Check} $RadioLatest
-    ${EndIf}
     StrCmp $NoUninstallerFlag "1" 0 +2
       ${NSD_Check} $CheckNoUninstaller
     StrCmp $NoShortcutFlag "1" 0 +2
       ${NSD_Check} $CheckNoShortcut
 
-    ; Apply the restored visibility / enabled state.
-    Call UpdateAdvancedUI
+    ${If} $BuildMode == "specific"
+      SendMessage $ComboBuildMode ${CB_SETCURSEL} 2 0
+      ${NSD_SetText} $EditBuildNumber "$BuildNumber"
+    ${ElseIf} $BuildMode == "latest"
+      SendMessage $ComboBuildMode ${CB_SETCURSEL} 1 0
+    ${Else}
+      SendMessage $ComboBuildMode ${CB_SETCURSEL} 0 0
+    ${EndIf}
+
+    ${If} $BuildModeCW == "specific"
+      SendMessage $ComboBuildModeCW ${CB_SETCURSEL} 2 0
+      ${NSD_SetText} $EditBuildNumberCW "$BuildNumberCW"
+    ${ElseIf} $BuildModeCW == "latest"
+      SendMessage $ComboBuildModeCW ${CB_SETCURSEL} 1 0
+    ${Else}
+      SendMessage $ComboBuildModeCW ${CB_SETCURSEL} 0 0
+    ${EndIf}
+
+    ; Apply the restored visibility state.
+    Call UpdateVariantUI
   ${EndIf}
 
   nsDialogs::Show
@@ -648,7 +662,7 @@ Function VariantSelectPageLeave
   StrCpy $InstallCMS $0
   StrCpy $InstallCMSCW $1
 
-  ; --- Advanced CMS client options (Install mode only) ---
+  ; --- Per-variant version selection and advanced options (Install mode only) ---
   ${If} $InstallMode == 1
     ${NSD_GetState} $CheckAdvOpt $0
     StrCpy $AdvOptFlag $0
@@ -657,105 +671,173 @@ Function VariantSelectPageLeave
     ${NSD_GetState} $CheckNoShortcut $0
     StrCpy $NoShortcutFlag $0
 
-    ; Version selection (only meaningful for a full CMS download). An explicit
-    ; choice overrides the automatic (date-based) --build flag.
-    ${NSD_GetState} $CheckSpecificVer $0
-    ${If} $0 == 1
-      StrCpy $SpecificVerFlag "1"
-      ${NSD_GetState} $RadioSpecificBuild $1
-      ${If} $1 == 1
-        StrCpy $BuildChoiceFlag "1"
+    ; CMS build selection.
+    ${If} $InstallCMS == 1
+      SendMessage $ComboBuildMode ${CB_GETCURSEL} 0 0 $1
+      ${If} $1 == 2
+        StrCpy $BuildMode "specific"
         ; Build number must be non-empty and digits only.
         ${NSD_GetText} $EditBuildNumber $BuildNumber
         Push $BuildNumber
         Call IsDigits
         Pop $2
         ${If} $2 == 0
-          MessageBox MB_ICONEXCLAMATION "$(STR_VARIANT_BUILD_INVALID)"
+          MessageBox MB_ICONEXCLAMATION "$(STR_VARIANT_BUILD_INVALID_CMS)"
           Abort
         ${EndIf}
         StrCpy $BuildFlag "--build $BuildNumber"
-      ${Else}
-        StrCpy $BuildChoiceFlag ""
-        StrCpy $BuildNumber ""
-        ; "Latest version": drop the automatic build flag.
+      ${ElseIf} $1 == 1
+        StrCpy $BuildMode "latest"
+        ; "Latest version": drop the build flag so the latest build is
+        ; discovered by exhaustive search.
         StrCpy $BuildFlag ""
+      ${Else}
+        StrCpy $BuildMode "default"
+        StrCpy $BuildFlag "--build default"
       ${EndIf}
     ${Else}
-      StrCpy $SpecificVerFlag ""
-      StrCpy $BuildChoiceFlag ""
-      StrCpy $BuildNumber ""
-      ; Leave the automatic (date-based) build flag untouched.
+      StrCpy $BuildFlag "--build default"
+    ${EndIf}
+
+    ; CMS CW build selection.
+    ${If} $InstallCMSCW == 1
+      SendMessage $ComboBuildModeCW ${CB_GETCURSEL} 0 0 $1
+      ${If} $1 == 2
+        StrCpy $BuildModeCW "specific"
+        ; Build number must be non-empty and digits only.
+        ${NSD_GetText} $EditBuildNumberCW $BuildNumberCW
+        Push $BuildNumberCW
+        Call IsDigits
+        Pop $2
+        ${If} $2 == 0
+          MessageBox MB_ICONEXCLAMATION "$(STR_VARIANT_BUILD_INVALID_CW)"
+          Abort
+        ${EndIf}
+        StrCpy $BuildFlagCW "--build $BuildNumberCW"
+      ${ElseIf} $1 == 1
+        StrCpy $BuildModeCW "latest"
+        ; "Latest version": drop the build flag so the latest build is
+        ; discovered by exhaustive search.
+        StrCpy $BuildFlagCW ""
+      ${Else}
+        StrCpy $BuildModeCW "default"
+        StrCpy $BuildFlagCW "--build default"
+      ${EndIf}
+    ${Else}
+      StrCpy $BuildFlagCW "--build default"
     ${EndIf}
   ${Else}
-    ; Update mode does not offer advanced options. Reset everything so a
-    ; previous Install-mode selection cannot leak in, and restore the
-    ; automatic build flag for any later full install.
+    ; Update mode does not offer version selectors. Reset everything so a
+    ; previous Install-mode selection cannot leak in, and restore the default
+    ; build flags for any later full install.
     StrCpy $AdvOptFlag ""
-    StrCpy $SpecificVerFlag ""
-    StrCpy $BuildChoiceFlag ""
+    StrCpy $BuildMode "default"
+    StrCpy $BuildModeCW "default"
     StrCpy $NoUninstallerFlag ""
     StrCpy $NoShortcutFlag ""
     StrCpy $BuildNumber ""
+    StrCpy $BuildNumberCW ""
     Call SetDefaultBuildFlag
   ${EndIf}
 FunctionEnd
 
-; Keep the last-entered build number across Back/Next navigation.
+; Keep the last-entered build numbers across Back/Next navigation.
 Function OnBuildTextChange
   ${NSD_GetText} $EditBuildNumber $BuildNumber
 FunctionEnd
 
-; Show/hide the advanced CMS client options on the variant page based on the
-; current checkbox states. The "install specific version" checkbox reveals the
-; radio group and build-number box; the build-number box is only enabled when
-; the "specific build number" radio is selected.
-Function UpdateAdvancedUI
-  ; Visibility of the whole advanced group.
-  ${NSD_GetState} $CheckAdvOpt $0
-  ${If} $0 == 1
-    System::Call "user32::ShowWindow(p $CheckSpecificVer, i ${SW_SHOW})"
-    System::Call "user32::ShowWindow(p $CheckNoUninstaller, i ${SW_SHOW})"
-    System::Call "user32::ShowWindow(p $CheckNoShortcut, i ${SW_SHOW})"
+Function OnBuildTextChangeCW
+  ${NSD_GetText} $EditBuildNumberCW $BuildNumberCW
+FunctionEnd
 
-    ; The "install specific version" checkbox reveals the radio group + box.
-    ${NSD_GetState} $CheckSpecificVer $1
-    ${If} $1 == 1
-      System::Call "user32::ShowWindow(p $RadioSpecificBuild, i ${SW_SHOW})"
-      System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_SHOW})"
-      System::Call "user32::ShowWindow(p $RadioLatest, i ${SW_SHOW})"
-    ${Else}
-      System::Call "user32::ShowWindow(p $RadioSpecificBuild, i ${SW_HIDE})"
-      System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_HIDE})"
-      System::Call "user32::ShowWindow(p $RadioLatest, i ${SW_HIDE})"
-    ${EndIf}
-  ${Else}
-    System::Call "user32::ShowWindow(p $CheckSpecificVer, i ${SW_HIDE})"
-    System::Call "user32::ShowWindow(p $RadioSpecificBuild, i ${SW_HIDE})"
-    System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_HIDE})"
-    System::Call "user32::ShowWindow(p $RadioLatest, i ${SW_HIDE})"
-    System::Call "user32::ShowWindow(p $CheckNoUninstaller, i ${SW_HIDE})"
-    System::Call "user32::ShowWindow(p $CheckNoShortcut, i ${SW_HIDE})"
+; Combo box change callbacks. The control handle is pushed onto the stack
+; before the callback runs; pop it before calling the shared updater.
+Function OnBuildModeChange
+  Pop $0
+  Call UpdateVariantUI
+FunctionEnd
+
+Function OnBuildModeChangeCW
+  Pop $0
+  Call UpdateVariantUI
+FunctionEnd
+
+; Show/hide the per-variant version selectors and the advanced options on the
+; variant page based on the current checkbox and combo box states. A variant's
+; selector is shown only while that variant is selected, and its build-number
+; box only while "specific build number" is chosen.
+Function UpdateVariantUI
+  ${If} $InstallMode != 1
+    Return
   ${EndIf}
 
-  ; Persist the current checkbox states immediately so they survive a Back
-  ; navigation (Back skips the Leave callback). Collapsing the group only
-  ; hides the controls; their selections are preserved.
+  ; Persist the current states immediately so they survive a Back navigation
+  ; (Back skips the Leave callback). Collapsing a group only hides the
+  ; controls; their selections are preserved.
+  ${NSD_GetState} $CheckCMS $0
+  StrCpy $InstallCMS $0
+  ${NSD_GetState} $CheckCMSCW $1
+  StrCpy $InstallCMSCW $1
   ${NSD_GetState} $CheckAdvOpt $0
   StrCpy $AdvOptFlag $0
-  ${NSD_GetState} $CheckSpecificVer $0
-  StrCpy $SpecificVerFlag $0
   ${NSD_GetState} $CheckNoUninstaller $0
   StrCpy $NoUninstallerFlag $0
   ${NSD_GetState} $CheckNoShortcut $0
   StrCpy $NoShortcutFlag $0
 
-  ; Enable the build-number box only for the "specific build number" radio.
-  ${NSD_GetState} $RadioSpecificBuild $0
-  ${If} $0 == 1
-    System::Call "user32::EnableWindow(p $EditBuildNumber, i 1)"
+  ; Combo box indices: 0 = default version, 1 = latest version,
+  ; 2 = specific build number.
+  SendMessage $ComboBuildMode ${CB_GETCURSEL} 0 0 $2
+  ${If} $2 == 1
+    StrCpy $BuildMode "latest"
+  ${ElseIf} $2 == 2
+    StrCpy $BuildMode "specific"
   ${Else}
-    System::Call "user32::EnableWindow(p $EditBuildNumber, i 0)"
+    StrCpy $BuildMode "default"
+  ${EndIf}
+
+  SendMessage $ComboBuildModeCW ${CB_GETCURSEL} 0 0 $2
+  ${If} $2 == 1
+    StrCpy $BuildModeCW "latest"
+  ${ElseIf} $2 == 2
+    StrCpy $BuildModeCW "specific"
+  ${Else}
+    StrCpy $BuildModeCW "default"
+  ${EndIf}
+
+  ; CMS selector: visible only while the CMS variant is selected.
+  ${If} $InstallCMS == "1"
+    System::Call "user32::ShowWindow(p $ComboBuildMode, i ${SW_SHOW})"
+    ${If} $BuildMode == "specific"
+      System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_SHOW})"
+    ${Else}
+      System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_HIDE})"
+    ${EndIf}
+  ${Else}
+    System::Call "user32::ShowWindow(p $ComboBuildMode, i ${SW_HIDE})"
+    System::Call "user32::ShowWindow(p $EditBuildNumber, i ${SW_HIDE})"
+  ${EndIf}
+
+  ; CMS CW selector: visible only while the CMS CW variant is selected.
+  ${If} $InstallCMSCW == "1"
+    System::Call "user32::ShowWindow(p $ComboBuildModeCW, i ${SW_SHOW})"
+    ${If} $BuildModeCW == "specific"
+      System::Call "user32::ShowWindow(p $EditBuildNumberCW, i ${SW_SHOW})"
+    ${Else}
+      System::Call "user32::ShowWindow(p $EditBuildNumberCW, i ${SW_HIDE})"
+    ${EndIf}
+  ${Else}
+    System::Call "user32::ShowWindow(p $ComboBuildModeCW, i ${SW_HIDE})"
+    System::Call "user32::ShowWindow(p $EditBuildNumberCW, i ${SW_HIDE})"
+  ${EndIf}
+
+  ; Advanced options group.
+  ${If} $AdvOptFlag == "1"
+    System::Call "user32::ShowWindow(p $CheckNoUninstaller, i ${SW_SHOW})"
+    System::Call "user32::ShowWindow(p $CheckNoShortcut, i ${SW_SHOW})"
+  ${Else}
+    System::Call "user32::ShowWindow(p $CheckNoUninstaller, i ${SW_HIDE})"
+    System::Call "user32::ShowWindow(p $CheckNoShortcut, i ${SW_HIDE})"
   ${EndIf}
 FunctionEnd
 

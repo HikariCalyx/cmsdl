@@ -92,6 +92,45 @@ const PARALLEL_PROBES: usize = 16;
 /// next exhaustive search can resume from there instead of from the default.
 const LAST_CLIENT_VERSION_FILE: &str = "last_client_version.ini";
 
+// ── Build selection ─────────────────────────────────────────────────────────
+
+/// Which full-client build to download.
+///
+/// Parsed from the `--build` command-line option: either the literal `default`
+/// or a numeric build number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildSelection {
+    /// The build advertised by the launcher's initial file list
+    /// ([`CmsConfig::initial_client_list_url`]).
+    Default,
+    /// A specific build number, fetched directly.
+    Specific(u32),
+}
+
+impl std::str::FromStr for BuildSelection {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("default") {
+            Ok(Self::Default)
+        } else {
+            value.parse::<u32>().map(Self::Specific).map_err(|_| {
+                format!("invalid build '{value}': expected a build number or 'default'")
+            })
+        }
+    }
+}
+
+impl std::fmt::Display for BuildSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("default"),
+            Self::Specific(number) => write!(f, "{number}"),
+        }
+    }
+}
+
 /// Build the client-file-list path (relative to the download host) for a given
 /// build number, e.g. `/v3client/build/5/8848/apppc/1020/client_all_files_list.dat`.
 fn client_file_list_path(number: u32) -> String {
@@ -493,10 +532,12 @@ pub struct ClientFileList {
 
 /// Download and parse the client file list summary.
 ///
-/// When `build` is `Some(n)`, the manifest for build `n` is fetched directly
-/// and an error is returned if that build does not exist on the server.
-/// When `build` is `None`, the latest build is discovered by exhaustive search.
-pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<u32>) -> Result<ClientFileList> {
+/// When `build` is `Some(BuildSelection::Specific(n))`, the manifest for build
+/// `n` is fetched directly and an error is returned if that build does not exist
+/// on the server. `Some(BuildSelection::Default)` uses the build advertised by
+/// the launcher's initial file list. When `build` is `None`, the latest build
+/// is discovered by exhaustive search.
+pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<ClientFileList> {
     let (info, _) = get_client_file_list_full(allow_insecure, proxy, build)?;
     Ok(info)
 }
@@ -504,10 +545,8 @@ pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, buil
 /// Download and parse the client file list, returning both the summary and the
 /// full list of `(forward-slash path, size)` pairs for every file entry.
 ///
-/// When `build` is `Some(n)`, the manifest for build `n` is fetched directly
-/// and an error is returned if that build does not exist on the server.
-/// When `build` is `None`, the latest build is discovered by exhaustive search.
-pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<u32>) -> Result<(ClientFileList, Vec<(String, u64)>)> {
+/// See [`get_client_file_list_info`] for the meaning of `build`.
+pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<(ClientFileList, Vec<(String, u64)>)> {
     let agent = crate::net::agent(allow_insecure, proxy);
     let challenge_code = get_challenge_key(&agent).context("failed to obtain challenge code")?;
 
@@ -606,20 +645,32 @@ pub fn list_builds_since(
 
 /// Resolve a build number and fetch the corresponding file-list contents.
 ///
-/// When `build` is `Some(n)`, the manifest for `n` is fetched directly; an
-/// error is returned when the build does not exist on the server.
-/// When `build` is `None`, the latest build is discovered by exhaustive search
-/// (see [`discover_latest_client_number_with`]) and its manifest is fetched.
+/// `Some(BuildSelection::Specific(n))` fetches the manifest for `n` directly and
+/// errors when the build does not exist on the server.
+/// `Some(BuildSelection::Default)` downloads the launcher's public initial file
+/// list and uses the build number recorded in its header.
+/// `None` discovers the latest build by exhaustive search (see
+/// [`discover_latest_client_number_with`]) and fetches its manifest.
 fn fetch_build_and_contents(
     agent: &ureq::Agent,
     challenge: &str,
-    build: Option<u32>,
+    build: Option<BuildSelection>,
 ) -> Result<(u32, String)> {
     match build {
-        Some(n) => match fetch_client_file_list_for(agent, challenge, n)? {
-            Some((contents, _)) => Ok((n, contents)),
-            None => bail!("build {n} does not exist or is not available on the server"),
-        },
+        Some(BuildSelection::Specific(number)) => {
+            match fetch_client_file_list_for(agent, challenge, number)? {
+                Some((contents, _)) => Ok((number, contents)),
+                None => bail!("build {number} does not exist or is not available on the server"),
+            }
+        }
+        Some(BuildSelection::Default) => {
+            let url = config().initial_client_list_url;
+            let contents = http_get_text(agent, url)
+                .context("failed to download the default client file list")?;
+            let number = parse_client_number_from_header(&contents)
+                .context("failed to read the build number from the default client file list")?;
+            Ok((number, contents))
+        }
         None => {
             let number = discover_latest_client_number_with(agent, challenge)?;
             let utc8_time = get_current_utc8_time();
@@ -1246,7 +1297,7 @@ pub fn download_client(
     filter: Option<&crate::filter::FileFilter>,
     allow_insecure: bool,
     proxy: Option<&str>,
-    build: Option<u32>,
+    build: Option<BuildSelection>,
     purge_wz_files: bool,
 ) -> Result<()> {
     // A shared HTTP agent with a read timeout, so a connection that stops
@@ -2672,6 +2723,15 @@ mod tests {
             client_file_list_path(1020),
             "/v3client/build/5/8848/apppc/1020/client_all_files_list.dat"
         );
+    }
+
+    #[test]
+    fn parses_build_selection() {
+        assert_eq!("default".parse::<BuildSelection>(), Ok(BuildSelection::Default));
+        assert_eq!("DEFAULT".parse::<BuildSelection>(), Ok(BuildSelection::Default));
+        assert_eq!("1210".parse::<BuildSelection>(), Ok(BuildSelection::Specific(1210)));
+        assert!("".parse::<BuildSelection>().is_err());
+        assert!("latest".parse::<BuildSelection>().is_err());
     }
 
     #[test]

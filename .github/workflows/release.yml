@@ -145,13 +145,9 @@ jobs:
           makensis installer.nsi
           makensis installer_tms.nsi
 
-      - name: Add tag suffix to installer filename
-        if: startsWith(github.ref, 'refs/tags/')
-        working-directory: nsis
-        run: |
-          for f in MapleStory*-installer.exe; do
-            mv "$f" "${f%.exe}_${{ github.ref_name }}.exe"
-          done
+      # The installer file names already carry the CMSDL version (they are
+      # produced by the OutFile directives in the .nsi scripts), so keep those
+      # original names instead of appending the release tag.
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

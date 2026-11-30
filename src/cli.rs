@@ -230,13 +230,15 @@ pub struct Cli {
     #[arg(long)]
     pub invert_filter: bool,
 
-    /// Use a specific build number instead of searching for the latest.
+    /// Use a specific build number or the launcher's default build.
     ///
-    /// Only valid with `--download` and `--check` for the `cms` region.
-    /// The manifest for the given build number is fetched directly; an error is
-    /// returned if the build does not exist on the server.
-    #[arg(long, value_name = "NUMBER")]
-    pub build: Option<u32>,
+    /// Only valid with `--download` and `--check` for the `cms` (or `cms_cw`)
+    /// region. Pass `default` to download the build advertised by the
+    /// launcher's initial file list, or a numeric build to fetch that manifest
+    /// directly; an error is returned if the build does not exist on the
+    /// server.
+    #[arg(long, value_name = "NUMBER|default")]
+    pub build: Option<crate::cms::BuildSelection>,
 
     /// With `--patch list`, show only patches whose major version is at least
     /// this number (e.g. `--build-since=225` shows V225.x and later).
