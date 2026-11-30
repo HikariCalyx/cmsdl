@@ -23,6 +23,11 @@ Unicode true
 ; may not run correctly.
 !define MIN_RECOMMENDED_WIN10_BUILD 19041
 
+; Process exit codes reported by the Windows loader when a required DLL (e.g.
+; VCRUNTIME140.dll) cannot be found (0xC0000135), in signed and unsigned form.
+!define STATUS_DLL_NOT_FOUND "-1073741515"
+!define STATUS_DLL_NOT_FOUND_ALT "3221225781"
+
 ; Product Info (English)
 !define PRODUCT_NAME "MapleStory TW"
 
@@ -111,6 +116,7 @@ LangString STR_PATCHING ${LANG_ENGLISH} "Updating game files..."
 LangString STR_DOWNLOAD_FAILED ${LANG_ENGLISH} "Game file download failed with error code $0."
 LangString STR_PATCH_FAILED ${LANG_ENGLISH} "Game update failed with error code $0."
 LangString STR_MSVC_FAILED ${LANG_ENGLISH} "MSVC runtime installation failed with error code $0."
+LangString STR_MSVC_MISSING ${LANG_ENGLISH} "The Microsoft Visual C++ runtime (VCRUNTIME140.dll) is missing. It will be installed now, then the previous operation will be retried.$\n$\nAfter you click OK, please grant the UAC permission request (if available), and do not close the upcoming PowerShell window."
 LangString STR_SHORTCUT_FAILED ${LANG_ENGLISH} "Shortcut creation failed with error code $0."
 LangString STR_LAUNCH_PROMPT ${LANG_ENGLISH} "Installation completed. Would you like to launch the game now?"
 LangString STR_UNSUPPORTED_OS ${LANG_ENGLISH} "This application requires Windows 10 or later on x64 architecture.$\nYour system does not meet the requirements."
@@ -158,6 +164,7 @@ LangString STR_PATCHING ${LANG_TRADCHINESE} "正在更新遊戲檔案..."
 LangString STR_DOWNLOAD_FAILED ${LANG_TRADCHINESE} "遊戲檔案下載失敗，錯誤代碼：$0。"
 LangString STR_PATCH_FAILED ${LANG_TRADCHINESE} "遊戲更新失敗，錯誤代碼：$0。"
 LangString STR_MSVC_FAILED ${LANG_TRADCHINESE} "MSVC 運行時安裝失敗，錯誤代碼：$0。"
+LangString STR_MSVC_MISSING ${LANG_TRADCHINESE} "缺少 Microsoft Visual C++ 執行階段（VCRUNTIME140.dll）。現在將自動安裝執行階段，然後重試先前的操作。$\n$\n點擊「確定」後，請允許 UAC 權限請求（如有），並請勿關閉即將開啟的 PowerShell 視窗。"
 LangString STR_SHORTCUT_FAILED ${LANG_TRADCHINESE} "創建捷徑失敗，錯誤代碼：$0。"
 LangString STR_LAUNCH_PROMPT ${LANG_TRADCHINESE} "安裝完成。您要立即啟動遊戲嗎？"
 LangString STR_UNSUPPORTED_OS ${LANG_TRADCHINESE} "此程式需要 Windows 10 或更高版本（64位元）。$\n請升級作業系統後再使用。"
@@ -337,6 +344,53 @@ Function GetWindowsBuild
   ${Else}
     StrCpy $WinBuildFull "$WinBuild.$WinBuildRevision"
   ${EndIf}
+FunctionEnd
+
+; ============================================================================
+; Helpers: Microsoft Visual C++ runtime
+; ============================================================================
+
+; Install the Microsoft Visual C++ runtime with get_msvc.ps1 (elevated through
+; UAC). The exit code of the elevated PowerShell process is stored in $0.
+Function InstallMsvcRuntime
+  Push $R0
+  StrCpy $R0 $OUTDIR
+
+  SetOutPath "$TEMP"
+  File "..\nsis\get_msvc.ps1"
+  ${DisableX64FSRedirection}
+  ExecWait 'powershell.exe -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -Wait -ArgumentList @(\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"$TEMP\get_msvc.ps1\")"' $0
+  ${EnableX64FSRedirection}
+
+  SetOutPath "$R0"
+  Pop $R0
+FunctionEnd
+
+; Verify that the freshly extracted cmsdl.exe can start. If Windows reports a
+; missing DLL (e.g. VCRUNTIME140.dll), install the Microsoft Visual C++ runtime
+; and retry the same command, so the rest of the operation can proceed.
+Function EnsureCmsdlRuntime
+  Push $R0
+
+  nsExec::Exec '"$INSTDIR\cmsdl.exe" --version'
+  Pop $R0
+  ${If} $R0 == "${STATUS_DLL_NOT_FOUND}"
+  ${OrIf} $R0 == "${STATUS_DLL_NOT_FOUND_ALT}"
+    MessageBox MB_OK|MB_ICONINFORMATION "$(STR_MSVC_MISSING)" /SD IDOK
+    Call InstallMsvcRuntime
+    StrCmp $0 "0" +3
+      MessageBox MB_ICONSTOP "$(STR_MSVC_FAILED)"
+      Abort
+    nsExec::Exec '"$INSTDIR\cmsdl.exe" --version'
+    Pop $R0
+    ${If} $R0 == "${STATUS_DLL_NOT_FOUND}"
+    ${OrIf} $R0 == "${STATUS_DLL_NOT_FOUND_ALT}"
+      MessageBox MB_ICONSTOP "$(STR_MSVC_FAILED)"
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  Pop $R0
 FunctionEnd
 
 ; ============================================================================
@@ -779,6 +833,9 @@ Section "Install"
     ; Extract cmsdl.exe
     File "..\target\release\cmsdl.exe"
 
+    ; Install the MSVC runtime first if cmsdl.exe cannot start without it.
+    Call EnsureCmsdlRuntime
+
     ; Registry + uninstaller.  Skip in portable mode.
     StrCmp $PortableFlag "1" +2
       Call WriteRegInfo
@@ -818,6 +875,9 @@ Section "Install"
     ; Extract cmsdl.exe. Do NOT write registry or uninstaller - patching
     ; only updates the existing game installation.
     File "..\target\release\cmsdl.exe"
+
+    ; Install the MSVC runtime first if cmsdl.exe cannot start without it.
+    Call EnsureCmsdlRuntime
 
     ; When Gaming VPN Mode is enabled, copy cmsdl.exe to $TEMP as
     ; MapleStory.exe so that gaming VPN / accelerator software can
@@ -868,11 +928,7 @@ Section "Install"
   ; MSVC MODE
   ; ----------------------------------------------------------------------
   modeMSVC:
-    SetOutPath "$TEMP"
-    File "..\nsis\get_msvc.ps1"
-    ${DisableX64FSRedirection}
-    ExecWait 'powershell.exe -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -Wait -ArgumentList @(\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"$TEMP\get_msvc.ps1\")"' $0
-    ${EnableX64FSRedirection}
+    Call InstallMsvcRuntime
     StrCmp $0 "0" sectionDone
       MessageBox MB_ICONSTOP "$(STR_MSVC_FAILED)"
       Abort
