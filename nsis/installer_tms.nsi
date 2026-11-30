@@ -62,6 +62,8 @@ Var RadioUpdate
 Var RadioUpdateCMSDL
 Var RadioMSVC
 Var RadioFixLogin
+Var ComboDownloadVariant
+Var DownloadRegion
 Var CheckConsole
 Var NoGuiFlag
 Var CloseFlag
@@ -119,6 +121,8 @@ LangString STR_PRODUCT_NAME ${LANG_ENGLISH} "${PRODUCT_NAME}"
 LangString STR_MODE_TITLE ${LANG_ENGLISH} "Choose Operation"
 LangString STR_MODE_SUBTITLE ${LANG_ENGLISH} "Select whether to install or update the game."
 LangString STR_MODE_INSTALL ${LANG_ENGLISH} "Install or repair (download the full game)"
+LangString STR_DOWNLOAD_VARIANT_DEFAULT ${LANG_ENGLISH} "Default Version"
+LangString STR_DOWNLOAD_VARIANT_NEXT ${LANG_ENGLISH} "Next Version"
 LangString STR_MODE_UPDATE ${LANG_ENGLISH} "Update (update an existing game installation)"
 LangString STR_MODE_UPDATE_CMSDL ${LANG_ENGLISH} "Update CMSDL"
 LangString STR_MODE_MSVC ${LANG_ENGLISH} "Repair Runtime (VCRUNTIME140.dll missing, etc)"
@@ -164,6 +168,8 @@ LangString STR_PRODUCT_NAME ${LANG_TRADCHINESE} "${PRODUCT_NAME_ZH}"
 LangString STR_MODE_TITLE ${LANG_TRADCHINESE} "選擇操作"
 LangString STR_MODE_SUBTITLE ${LANG_TRADCHINESE} "請選擇是安裝還是更新遊戲。"
 LangString STR_MODE_INSTALL ${LANG_TRADCHINESE} "安裝或修復（下載完整遊戲）"
+LangString STR_DOWNLOAD_VARIANT_DEFAULT ${LANG_TRADCHINESE} "預設版本"
+LangString STR_DOWNLOAD_VARIANT_NEXT ${LANG_TRADCHINESE} "下一版本"
 LangString STR_MODE_UPDATE ${LANG_TRADCHINESE} "更新（更新現有遊戲）"
 LangString STR_MODE_UPDATE_CMSDL ${LANG_TRADCHINESE} "升級 CMSDL"
 LangString STR_MODE_MSVC ${LANG_TRADCHINESE} "修復運行時（VCRUNTIME140.dll 丟失等錯誤）"
@@ -231,8 +237,9 @@ Function .onInit
     StrCpy $INSTDIR $R0
   ${EndIf}
 
-  ; Default operation mode is Install
+  ; Default operation mode is Install, using the regular TMS build.
   StrCpy $InstallMode "1"
+  StrCpy $DownloadRegion "tms"
 
   ; Default to the graphical patcher (console mode off). In GUI mode the
   ; window auto-closes when finished; --close-after-finishing is omitted when
@@ -343,18 +350,37 @@ Function ModeSelectPage
   Pop $Dialog
   StrCmp $Dialog "error" modeDone
 
-  ${NSD_CreateRadioButton} 10u 4u 95% 12u "$(STR_MODE_INSTALL)"
+  ${NSD_CreateRadioButton} 10u 4u 185u 12u "$(STR_MODE_INSTALL)"
   Pop $RadioInstall
+  ${NSD_OnClick} $RadioInstall OnModeRadioChange
+
+  ; Download variant selector (only meaningful for Install mode): the default
+  ; TMS build or the next (QA) build. Disabled for all other operation modes.
+  ${NSD_CreateDropList} 200u 4u 85u 40u ""
+  Pop $ComboDownloadVariant
+  ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_DEFAULT)"
+  ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_NEXT)"
+  ${NSD_OnChange} $ComboDownloadVariant OnDownloadVariantChange
+  ${If} $DownloadRegion == "tms_qa"
+    SendMessage $ComboDownloadVariant ${CB_SETCURSEL} 1 0
+  ${Else}
+    SendMessage $ComboDownloadVariant ${CB_SETCURSEL} 0 0
+  ${EndIf}
+
   ${NSD_CreateRadioButton} 10u 20u 95% 12u "$(STR_MODE_UPDATE)"
   Pop $RadioUpdate
+  ${NSD_OnClick} $RadioUpdate OnModeRadioChange
   ${NSD_CreateRadioButton} 10u 36u 95% 12u "$(STR_MODE_UPDATE_CMSDL)"
   Pop $RadioUpdateCMSDL
+  ${NSD_OnClick} $RadioUpdateCMSDL OnModeRadioChange
   ${NSD_CreateRadioButton} 10u 52u 95% 12u "$(STR_MODE_MSVC)"
   Pop $RadioMSVC
+  ${NSD_OnClick} $RadioMSVC OnModeRadioChange
   ; Network reset for "unable to login to server" errors. Calls
   ; reset_network.ps1, which needs Administrator rights (UAC prompt).
   ${NSD_CreateRadioButton} 10u 68u 95% 12u "$(STR_MODE_FIX_LOGIN)"
   Pop $RadioFixLogin
+  ${NSD_OnClick} $RadioFixLogin OnModeRadioChange
 
   ; Console-mode opt-in checkbox (always available). When checked, the created
   ; shortcut and the post-install launch pass --no-gui so the patcher runs in
@@ -406,6 +432,7 @@ Function ModeSelectPage
     ${NSD_Check} $RadioFixLogin
 
   modeShow:
+  Call UpdateDownloadVariantUI
   nsDialogs::Show
   modeDone:
 FunctionEnd
@@ -433,6 +460,9 @@ Function ModeSelectPageLeave
   setFixLogin:
     StrCpy $InstallMode "5"
   leaveDone:
+    ; Persist the selected download variant for the install-mode download.
+    Call SaveDownloadVariant
+
     ; Console-mode checkbox: set the --no-gui flag when checked. In GUI mode
     ; also request auto-close after patching; omit it when --no-gui is set.
     ${NSD_GetState} $CheckConsole $0
@@ -467,6 +497,41 @@ Function ModeSelectPageLeave
     ${Else}
       StrCpy $PortableFlag ""
     ${EndIf}
+FunctionEnd
+
+; Enable/disable the download variant combo box. It only applies to Install
+; mode, so it is disabled while any other operation mode is selected.
+Function UpdateDownloadVariantUI
+  ${NSD_GetState} $RadioInstall $0
+  ${If} $0 == 1
+    System::Call "user32::EnableWindow(p $ComboDownloadVariant, i 1)"
+  ${Else}
+    System::Call "user32::EnableWindow(p $ComboDownloadVariant, i 0)"
+  ${EndIf}
+FunctionEnd
+
+; Radio button click callback. The control handle is pushed onto the stack
+; before the callback runs; pop it before calling the shared updater.
+Function OnModeRadioChange
+  Pop $0
+  Call UpdateDownloadVariantUI
+FunctionEnd
+
+; Combo box change callback (the control handle is pushed onto the stack).
+Function OnDownloadVariantChange
+  Pop $0
+  Call SaveDownloadVariant
+FunctionEnd
+
+; Persist the selected download variant as a region token:
+; index 0 (Default Version) -> "tms", index 1 (Next Version) -> "tms_qa".
+Function SaveDownloadVariant
+  SendMessage $ComboDownloadVariant ${CB_GETCURSEL} 0 0 $0
+  ${If} $0 == 1
+    StrCpy $DownloadRegion "tms_qa"
+  ${Else}
+    StrCpy $DownloadRegion "tms"
+  ${EndIf}
 FunctionEnd
 
 ; Skip the directory page only for modes that don't need an install path.
@@ -738,9 +803,9 @@ Section "Install"
     ; window where its indicatif progress bars can render.
     DetailPrint "$(STR_DOWNLOADING)"
     StrCmp $GamingVPNFlag "1" 0 +3
-      ExecWait '"$TEMP\MapleStory.exe" tms --download "$INSTDIR" --allow-insecure --purge-wz-files --no-gui$ProxyFlag' $0
+      ExecWait '"$TEMP\MapleStory.exe" $DownloadRegion --download "$INSTDIR" --allow-insecure --purge-wz-files --no-gui$ProxyFlag' $0
       Goto checkDownloadResult
-    ExecWait '"$INSTDIR\cmsdl.exe" tms --download "$INSTDIR" --purge-wz-files$NoGuiFlag$CloseFlag$ProxyFlag' $0
+    ExecWait '"$INSTDIR\cmsdl.exe" $DownloadRegion --download "$INSTDIR" --purge-wz-files$NoGuiFlag$CloseFlag$ProxyFlag' $0
     checkDownloadResult:
     StrCmp $0 "0" makeShortcuts
       MessageBox MB_ICONSTOP "$(STR_DOWNLOAD_FAILED)"
