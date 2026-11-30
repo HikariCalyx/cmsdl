@@ -36,6 +36,7 @@ gui-error-verification = File verification failed. The downloaded files may be c
 gui-error-invalid-client = The selected folder is not a valid game client.
 gui-error-invalid-version = The requested version is invalid or not available.
 gui-error-no-patch = No applicable update patch was found. You may need to reinstall the game.
+gui-error-pre-release-no-patch = A new game version (V%s) has been announced, but its auto patch file is not available yet. Please try again later.
 gui-error-unknown = An unexpected error occurred. See the log file for details.
 gui-view-log = View log
 gui-patcher-clear-nxoverlay-cache = Clearing NxOverlay cache

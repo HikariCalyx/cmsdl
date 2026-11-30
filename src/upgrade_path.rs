@@ -378,9 +378,13 @@ fn run_tms(
     let check_client = version_arg.eq_ignore_ascii_case("latest");
 
     // ── 2. Target version ─────────────────────────────────────────────────
-    let target: i16 = if check_client {
-        match retry(NETWORK_RETRIES, || tms_patch::get_latest_version(&agent, qa)) {
-            Ok(v) => v,
+    // `latest` is resolved across both manifests: a pre-release build appears
+    // in the QA manifest before the production one is updated. `manifest_qa`
+    // records which manifest reported the target, so the full-client size and
+    // the patch fallback use matching data.
+    let (target, manifest_qa): (i16, bool) = if check_client {
+        match retry(NETWORK_RETRIES, || tms_patch::resolve_latest(&agent, qa)) {
+            Ok(resolved) => resolved,
             Err(e) => {
                 debug_net("resolving the latest TMS version", &e);
                 println!("error: patch server cannot be accessed");
@@ -389,7 +393,7 @@ fn run_tms(
         }
     } else {
         match version_arg.parse::<i16>() {
-            Ok(v) if v > 0 => v,
+            Ok(v) if v > 0 => (v, qa),
             _ => {
                 println!("current version: {current}");
                 println!("target version:  {version_arg}");
@@ -398,6 +402,9 @@ fn run_tms(
             }
         }
     };
+    // The newest client is a pre-release build when only the other manifest
+    // publishes it.
+    let pre_release = manifest_qa != qa;
 
     if current > target {
         println!("error: target client version is older than current client version");
@@ -419,8 +426,9 @@ fn run_tms(
     // that happens for `latest` (and at least one patch is available), fall back
     // to the last version actually reachable through the patch server. When no
     // patch at all leaves the current version - e.g. a client that is not a TMS
-    // client - there is no upgrade path.
-    let target = match resolve_tms_target(check_client, current, target, plan.reached) {
+    // client - there is no upgrade path. A pre-release target never falls back:
+    // its patch is genuinely not published yet.
+    let target = match resolve_tms_target(check_client, current, target, plan.reached, !pre_release) {
         TmsTarget::Reached => target,
         TmsTarget::Fallback(reached) => {
             eprintln!(
@@ -449,7 +457,7 @@ fn run_tms(
     let mut minor: Option<u64> = None;
 
     if check_client {
-        let info = match retry(NETWORK_RETRIES, || tms::get_product_info(&agent, qa)) {
+        let info = match retry(NETWORK_RETRIES, || tms::get_product_info(&agent, manifest_qa)) {
             Ok(i) => i,
             Err(e) => {
                 debug_net("fetching the TMS product manifest", &e);
@@ -474,6 +482,12 @@ fn run_tms(
     // ── 5. Human-readable summary ─────────────────────────────────────────
     println!("current version: {current}");
     println!("target version:  {target}");
+    if pre_release {
+        println!(
+            "pre-release:     yes (published in the {} manifest)",
+            if manifest_qa { "QA" } else { "production" }
+        );
+    }
     println!(
         "patches needed:  {} ({})",
         chain.len(),
@@ -531,7 +545,7 @@ fn run_tms(
     let command = format!(
         "{} {} --patch {target} {}",
         process_name(),
-        Region::Tms.code(),
+        if qa { "tms_qa" } else { "tms" },
         target_dir.display()
     );
 
@@ -616,11 +630,19 @@ enum TmsTarget {
 /// A partial chain is only acceptable for `latest`, where the full client may
 /// be published before its patch. Falling back requires that at least one patch
 /// was found (`reached > current`); an explicit unreachable target, or a client
-/// with no patch leaving its current version, has no upgrade path.
-fn resolve_tms_target(check_client: bool, current: i16, target: i16, reached: i16) -> TmsTarget {
+/// with no patch leaving its current version, has no upgrade path. A
+/// pre-release target (`allow_fallback == false`) never falls back, because its
+/// patch is simply not published yet.
+fn resolve_tms_target(
+    check_client: bool,
+    current: i16,
+    target: i16,
+    reached: i16,
+    allow_fallback: bool,
+) -> TmsTarget {
     if reached >= target {
         TmsTarget::Reached
-    } else if check_client && reached > current {
+    } else if check_client && allow_fallback && reached > current {
         TmsTarget::Fallback(reached)
     } else {
         TmsTarget::NoPatch
@@ -1089,20 +1111,46 @@ mod tests {
 
     #[test]
     fn tms_target_keeps_reachable_target() {
-        assert_eq!(resolve_tms_target(true, 280, 282, 282), TmsTarget::Reached);
-        assert_eq!(resolve_tms_target(false, 280, 281, 281), TmsTarget::Reached);
+        assert_eq!(
+            resolve_tms_target(true, 280, 282, 282, true),
+            TmsTarget::Reached
+        );
+        assert_eq!(
+            resolve_tms_target(false, 280, 281, 281, false),
+            TmsTarget::Reached
+        );
     }
 
     #[test]
     fn tms_target_falls_back_only_for_latest_with_progress() {
         assert_eq!(
-            resolve_tms_target(true, 280, 283, 282),
+            resolve_tms_target(true, 280, 283, 282, true),
             TmsTarget::Fallback(282)
         );
         // No patch at all leaves the current version (e.g. not a TMS client).
-        assert_eq!(resolve_tms_target(true, 253, 282, 253), TmsTarget::NoPatch);
+        assert_eq!(
+            resolve_tms_target(true, 253, 282, 253, true),
+            TmsTarget::NoPatch
+        );
         // An explicit unreachable target has no path.
-        assert_eq!(resolve_tms_target(false, 280, 285, 282), TmsTarget::NoPatch);
+        assert_eq!(
+            resolve_tms_target(false, 280, 285, 282, false),
+            TmsTarget::NoPatch
+        );
+    }
+
+    #[test]
+    fn tms_target_never_falls_back_for_a_pre_release() {
+        // The QA manifest publishes V284 while the patch server has no 283 -> 284
+        // patch: patching must stop instead of settling on an older version.
+        assert_eq!(
+            resolve_tms_target(true, 283, 284, 283, false),
+            TmsTarget::NoPatch
+        );
+        assert_eq!(
+            resolve_tms_target(true, 280, 283, 282, false),
+            TmsTarget::NoPatch
+        );
     }
 
     #[test]

@@ -86,6 +86,8 @@
 ### 台服 (新楓之谷)
 - `tms_qa` 與 `tms` 使用相同的指令和行為，但會從 `productInfo_qa.json` 取得 QA 清單。
 
+- `--patch latest` 與 `--upgrade-path-check latest` 會同時參考正式清單與 QA 清單來解析 `latest`：僅出現在 QA 清單中的預發布版本會作為目標版本，完整客戶端大小也取自該清單。若更新伺服器尚未發布可到達該版本的更新檔，指令會以「no applicable patch」停止，而不會退回舊版本。
+
 - 檢查最新的TMS客戶端：
 ```bash
 ./cmsdl tms --check

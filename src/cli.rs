@@ -40,6 +40,9 @@ pub struct Cli {
     /// Pass `list` to print every published patch. Pass a target version
     /// (e.g. `0.0.0.15`) or `latest` to apply patches up to that version to the
     /// client directory given as the second positional argument.
+    ///
+    /// For TMS, `latest` is resolved against both the production and the QA
+    /// manifest, so a pre-release build is used when it is published there.
     #[arg(long, value_name = "VERSION|list")]
     pub patch: Option<String>,
 
@@ -53,6 +56,10 @@ pub struct Cli {
     /// Supported for `cms`, `cms_cw`, `tms`, and `tms_qa`. Pass a target version
     /// (`0.0.0.22`-style for CMS, an integer like `285` for TMS/TMS QA) or `latest`,
     /// followed by the client directory.
+    ///
+    /// For TMS, `latest` is resolved against both the production and the QA
+    /// manifest, and the full client is compared against the manifest that
+    /// published the target version.
     ///
     /// Exit codes: 0 = patch is same size or smaller, 1 = no applicable patch,
     /// 2 = patches are larger than the full client, 3 = current client version

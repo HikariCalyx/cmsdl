@@ -131,6 +131,26 @@ pub fn is_network_connect_error(err: &anyhow::Error) -> bool {
     error_key(err).0 == "gui-error-network-connect"
 }
 
+/// The target version in an error reporting that the newest published client
+/// has no patch on the server yet, e.g.
+/// `no applicable patch from version 283 to version 284: ...`.
+///
+/// Returns `None` for any other error.
+fn pre_release_no_patch_version(text: &str) -> Option<String> {
+    const MARKER: &str = "does not have a patch reaching it yet";
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(MARKER) {
+        return None;
+    }
+    let start = lower.rfind("to version ")? + "to version ".len();
+    let version: String = lower
+        .get(start..)?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    (!version.is_empty()).then_some(version)
+}
+
 /// Pick the message key [`tr_error`] shows for `err`, plus the value for its
 /// `%s` placeholder (only `gui-error-server` has one: the HTTP status code).
 ///
@@ -193,6 +213,9 @@ fn error_key(err: &anyhow::Error) -> (&'static str, Option<String>) {
     }
 
     // 3) Well-known message patterns.
+    if let Some(version) = pre_release_no_patch_version(&chain_text) {
+        return ("gui-error-pre-release-no-patch", Some(version));
+    }
     let key = if lower.contains("checksum mismatch")
         || lower.contains("sha-256 mismatch")
         || lower.contains("size mismatch")
@@ -228,7 +251,7 @@ mod tests {
     /// a missing key would show the raw key (or an empty message) to the user.
     #[test]
     fn error_keys_present_in_all_catalogs() {
-        const KEYS: [&str; 14] = [
+        const KEYS: [&str; 15] = [
             "gui-error-network",
             "gui-error-network-dns",
             "gui-error-network-connect",
@@ -242,6 +265,7 @@ mod tests {
             "gui-error-invalid-client",
             "gui-error-invalid-version",
             "gui-error-no-patch",
+            "gui-error-pre-release-no-patch",
             "gui-error-unknown",
         ];
         for (name, src) in [("en", EN), ("zh-CN", ZH_CN), ("zh-TW", ZH_TW)] {
@@ -335,5 +359,22 @@ mod tests {
         let unknown = anyhow::anyhow!("something unexpected");
         assert!(!is_network_connect_error(&unknown));
         assert_eq!(tr_error(&unknown), tr("gui-error-unknown", &[]));
+    }
+
+    /// A version that is published before its patch reaches the server gets a
+    /// message of its own (including the version) rather than the generic
+    /// "unexpected error".
+    #[test]
+    fn pre_release_without_a_patch_is_classified() {
+        let err = anyhow::anyhow!(
+            "no applicable patch from version 283 to version 284: the QA manifest \
+             publishes that client, but the patch server does not have a patch \
+             reaching it yet"
+        );
+        assert_eq!(
+            tr_error(&err),
+            tr("gui-error-pre-release-no-patch", &["284"])
+        );
+        assert!(!is_network_connect_error(&err));
     }
 }

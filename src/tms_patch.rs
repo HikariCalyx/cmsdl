@@ -874,14 +874,23 @@ pub fn apply_patches(
         .timeout_read(READ_TIMEOUT)
         .build();
 
-    let target_version: i16 = if max_version.eq_ignore_ascii_case("latest") {
-        let v = get_latest_version(&agent, qa)?;
-        plog!("latest TMS version: {}", v);
-        v
-    } else {
-        max_version.parse::<i16>()
-            .map_err(|_| anyhow!("invalid version number '{}'; expected an integer like 281 or 'latest'", max_version))?
-    };
+    let (target_version, manifest_qa): (i16, bool) =
+        if max_version.eq_ignore_ascii_case("latest") {
+            let (version, manifest_qa) = resolve_latest(&agent, qa)?;
+            plog!("latest TMS version: {}", version);
+            (version, manifest_qa)
+        } else {
+            let version = max_version.parse::<i16>().map_err(|_| {
+                anyhow!(
+                    "invalid version number '{}'; expected an integer like 281 or 'latest'",
+                    max_version
+                )
+            })?;
+            (version, qa)
+        };
+    // The newest client is a pre-release build when it only exists in the
+    // manifest the requested region does not use.
+    let pre_release = manifest_qa != qa;
 
     // 3. Get the current client version from Data/Base/Base.wz.
     let current_version = get_current_version(target_dir)?;
@@ -1038,7 +1047,7 @@ pub fn apply_patches(
         plog!("\nrepairing {} corrupted file(s) from the full client...",
             all_corrupted.len());
         let still_failed = repair_corrupted_files(
-            target_dir, &all_corrupted, allow_insecure, proxy, qa,
+            target_dir, &all_corrupted, allow_insecure, proxy, manifest_qa,
         )?;
         if !still_failed.is_empty() {
             plog!("{} file(s) still could not be repaired:", still_failed.len());
@@ -1051,6 +1060,20 @@ pub fn apply_patches(
             );
         }
         plog!("all corrupted files were repaired.");
+    }
+
+    // A pre-release target that no patch reaches must not be reported as a
+    // successful patch run: the client stays behind the newest published
+    // version instead.
+    if pre_release && current < target_version {
+        bail!(
+            "no applicable patch from version {} to version {}: the {} manifest \
+             publishes that client, but the patch server does not have a patch \
+             reaching it yet",
+            current,
+            target_version,
+            if manifest_qa { "QA" } else { "production" }
+        );
     }
 
     if current == target_version {
@@ -1121,12 +1144,26 @@ pub fn apply_patch_file(
     }
 }
 
-/// Get the latest version number by downloading Base.wz from the TMS product
-/// manifest and reading its version with miniwzlib.
-pub(crate) fn get_latest_version(agent: &ureq::Agent, qa: bool) -> Result<i16> {
-    let info = crate::tms::get_product_info(agent, qa)
-        .context("failed to fetch TMS product manifest")?;
+/// Resolve the newest published version across the production and QA manifests.
+///
+/// Returns the version and the `qa` flag of the manifest that reported it. The
+/// flag differs from `region_qa` when the newest client is a pre-release build
+/// only present in the other manifest.
+pub(crate) fn resolve_latest(agent: &ureq::Agent, region_qa: bool) -> Result<(i16, bool)> {
+    let (info, manifest_qa) = crate::tms::newest_product_info(agent, region_qa)?;
+    if manifest_qa != region_qa {
+        plog!(
+            "version {} is published in the {} manifest; using it as the latest version.",
+            info.version,
+            if manifest_qa { "QA" } else { "production" }
+        );
+    }
+    let version = latest_version_from(agent, &info)?;
+    Ok((version, manifest_qa))
+}
 
+/// Read the version of a manifest's `Base.wz` with miniwzlib.
+fn latest_version_from(agent: &ureq::Agent, info: &crate::tms::ProductInfo) -> Result<i16> {
     // Find Base.wz in the file list.
     let base_wz = info.files.iter().find(|f| {
         let p = f.path.replace('\\', "/").to_ascii_lowercase();

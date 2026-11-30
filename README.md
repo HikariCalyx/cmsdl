@@ -87,6 +87,12 @@ Any command that lists a region also accepts `cms_cw` instead of `cms`, includin
 - `tms_qa` uses the same commands and behavior as `tms`, but fetches the QA
   manifest from `productInfo_qa.json`.
 
+- `--patch latest` and `--upgrade-path-check latest` resolve `latest` against
+  both manifests. A pre-release build published only in the QA manifest becomes
+  the target, and the full client size comes from that manifest. When the patch
+  server has no patch reaching it yet, the command stops with "no applicable
+  patch" instead of patching to an older version.
+
 - Get latest TMS client:
 ```bash
 ./cmsdl tms --check

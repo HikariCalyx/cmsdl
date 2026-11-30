@@ -36,6 +36,7 @@ gui-error-verification = 檔案校驗失敗。下載的檔案可能已損毀，�
 gui-error-invalid-client = 所選資料夾不是有效的遊戲用戶端。
 gui-error-invalid-version = 要求的版本無效或尚無法使用。
 gui-error-no-patch = 找不到適用的更新檔，您可能需要重新安裝遊戲。
+gui-error-pre-release-no-patch = 遊戲新版本（V%s）已公布，但對應的自動更新檔尚未上線，請稍後再試。
 gui-error-unknown = 發生未預期的錯誤。詳情請參閱記錄檔。
 gui-view-log = 檢視記錄
 gui-patcher-clear-nxoverlay-cache = 正在清除 NxOverlay 快取

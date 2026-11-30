@@ -36,6 +36,7 @@ gui-error-verification = 文件校验失败。下载的文件可能已损坏，�
 gui-error-invalid-client = 所选文件夹不是有效的游戏客户端。
 gui-error-invalid-version = 请求的版本无效或尚不可用。
 gui-error-no-patch = 找不到适用的更新补丁，您可能需要重新安装游戏。
+gui-error-pre-release-no-patch = 游戏新版本（%s）已公布，但对应的自动更新补丁尚未上线，请稍后再试。
 gui-error-unknown = 发生意外错误。详情请参阅日志文件。
 gui-view-log = 查看日志
 gui-patcher-clear-nxoverlay-cache = 正在清除 NxOverlay 缓存

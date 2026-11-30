@@ -827,13 +827,50 @@ fn read_client_wz_version(target_dir: &Path) -> Option<i16> {
 }
 
 /// Parse the numeric version out of a manifest version string (`"V282"` → 282).
-fn parse_manifest_version(version: &str) -> Option<i16> {
+pub(crate) fn parse_manifest_version(version: &str) -> Option<i16> {
     let start = version.find(|c: char| c.is_ascii_digit())?;
     let tail = &version[start..];
     let end = tail
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(tail.len());
     tail[..end].parse::<i16>().ok()
+}
+
+/// Whether the QA manifest should be used instead of the production one.
+///
+/// The newer version wins; `prefer_qa` breaks a tie in favour of the QA
+/// manifest (used when the requested region is `tms_qa`).
+fn prefer_qa_manifest(production: &str, qa: &str, prefer_qa: bool) -> bool {
+    let production_version = parse_manifest_version(production).unwrap_or(0);
+    let qa_version = parse_manifest_version(qa).unwrap_or(0);
+    if production_version == qa_version {
+        prefer_qa
+    } else {
+        qa_version > production_version
+    }
+}
+
+/// Fetch both manifests and return the one describing the newest client,
+/// together with the `qa` flag that fetched it.
+///
+/// A pre-release build is published in the QA manifest before the production
+/// manifest is updated, so `latest` has to consider both. A failed fetch is
+/// tolerated as long as the other manifest is reachable.
+pub fn newest_product_info(agent: &ureq::Agent, prefer_qa: bool) -> Result<(ProductInfo, bool)> {
+    let production = get_product_info(agent, false);
+    let qa = get_product_info(agent, true);
+    match (production, qa) {
+        (Ok(production_info), Ok(qa_info)) => {
+            if prefer_qa_manifest(&production_info.version, &qa_info.version, prefer_qa) {
+                Ok((qa_info, true))
+            } else {
+                Ok((production_info, false))
+            }
+        }
+        (Ok(production_info), Err(_)) => Ok((production_info, false)),
+        (Err(_), Ok(qa_info)) => Ok((qa_info, true)),
+        (Err(e), Err(_)) => Err(e),
+    }
 }
 
 /// Probe the standalone executable hotfix (`ExePatch.dat`) for `version`.
@@ -1388,6 +1425,15 @@ mod tests {
         assert_eq!(parse_manifest_version("V280.1"), Some(280));
         assert_eq!(parse_manifest_version("282"), Some(282));
         assert_eq!(parse_manifest_version("latest"), None);
+    }
+
+    #[test]
+    fn picks_the_newer_manifest() {
+        assert!(prefer_qa_manifest("V283", "V284", false));
+        assert!(!prefer_qa_manifest("V284", "V283", true));
+        // A tie keeps the caller's own manifest.
+        assert!(prefer_qa_manifest("V283", "V283", true));
+        assert!(!prefer_qa_manifest("V283", "V283", false));
     }
 
     #[test]
