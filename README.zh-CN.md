@@ -120,6 +120,37 @@
 ./cmsdl tms --download /path/to/tms/client --filter-regex=".wz$":"^Maple" --invert-filter
 ```
 
+### 保存清单文件
+保存对应大区的清单文件，方便查看或在离线环境中使用：
+```bash
+./cmsdl cms --save-manifest /path/to/client_all_files_list.dat --build 1210
+./cmsdl cms_cw --save-manifest /path/to/cms_cw/manifest
+./cmsdl tms --save-manifest /path/to/productInfo.json
+./cmsdl tms_qa --save-manifest /path/to/tms_qa/manifest
+```
+
+`cms`/`cms_cw` 保存的是 `client_all_files_list.dat`，可用 `--build` 指定版本（省略时使用最新版本）；`tms`/`tms_qa` 保存的是 `productInfo.json`。当路径是已存在的目录（或以路径分隔符结尾）时，文件会以其原始文件名保存到该目录中。目标位置已有的同名文件会被直接覆盖。
+
+### 重新生成清单文件
+从已安装的客户端重新生成 `client_all_files_list.dat`，例如清单文件被删除后需要恢复时：
+```bash
+./cmsdl cms --generate-manifest /path/to/cms/client --build 1210 -o client_all_files_list.dat
+./cmsdl cms_cw --generate-manifest /path/to/cms_cw/client --build 1266 -o manifest.dat
+```
+
+客户端目录作为位置参数，`-o/--output` 为必填项。`--build <NUMBER>` 也是必填项，因为版本号只存在于清单文件头中，请填写该客户端下载时对应的版本。版本字符串从客户端的 `LocalVersion3.xml` 读取。对应大区数据目录（CMS 为 `mxd`，CMS CW 为 `mxdclassic`）下的每个文件都会写入其大小与 MD5；补丁程序的 `DataBk` 备份目录与 `.incomplete` 标记文件会被跳过。当 `-o` 是已存在的目录（或以路径分隔符结尾）时，`client_all_files_list.dat` 会写入该目录中。目标位置已有的同名文件会被直接覆盖。
+
+### 从备份清单文件下载
+如果官方清单接口不可用（或某个版本已从官方清单中下架），可以配合 `--use-backup` 使用镜像的清单文件下载：
+```bash
+./cmsdl cms --download /path/to/cms/client --use-backup --build 1256
+./cmsdl cms_cw --download /path/to/cms_cw/client --use-backup --build 1266
+./cmsdl tms --download /path/to/tms/client --use-backup --build 286
+./cmsdl tms_qa --download /path/to/tms/client --use-backup --build 287
+```
+
+清单文件会从 `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/` 读取（`cms`/`cms_cw` 为 `client_all_files_list.dat`，`tms`/`tms_qa` 为 `productInfo.json`）。所有大区在使用 `--use-backup` 时都必须提供 `--build <NUMBER>`，且必须是数字（不接受 `default`）。只有清单文件来自镜像，客户端文件仍按清单中记录的地址下载。`--use-backup` 只能与 `--download` 一起使用。
+
 ### 升级路径检查
 在更新之前，可以先检查更新到指定版本所需的增量补丁是否比直接下载该版本的完整客户端更小：
 ```bash

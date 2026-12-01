@@ -75,6 +75,69 @@ pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, buil
     })
 }
 
+/// Fetch the raw client file list contents (CW endpoints).
+pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<String> {
+    crate::cms::with_config(CW_CONFIG, || {
+        crate::cms::get_client_file_list_contents(allow_insecure, proxy, build)
+    })
+}
+
+/// Regenerate a `client_all_files_list.dat` from a local CW client directory.
+pub fn generate_manifest(client_dir: &Path, build: u32, out_path: &Path) -> anyhow::Result<()> {
+    crate::cms::generate_manifest_with(client_dir, build, out_path, &CW_CONFIG)
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::generate_manifest;
+    use std::path::PathBuf;
+
+    fn test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cmsdl_generate_manifest_cw_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn generates_cw_manifest_with_cw_header_and_data_dir() {
+        let root = test_root("client");
+        let mxd = root.join("mxdclassic");
+        std::fs::create_dir_all(mxd.join("Maplestory_Classic_Data").join("Base")).unwrap();
+        std::fs::write(
+            mxd.join("LocalVersion3.xml"),
+            r#"<Root><zone791001093_8859_v3>{"version":{"v":"0.0.0.52","view":"V1.2"}}</zone791001093_8859_v3></Root>"#,
+        )
+        .unwrap();
+        std::fs::write(mxd.join("Maplestory_Classic.exe"), b"abc").unwrap();
+        std::fs::write(
+            mxd.join("Maplestory_Classic_Data")
+                .join("Base")
+                .join("Base.wz"),
+            b"hello",
+        )
+        .unwrap();
+
+        let out = root.join("client_all_files_list.dat");
+        generate_manifest(&root, 1266, &out).unwrap();
+        let contents = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+
+        assert_eq!(
+            lines[0],
+            "https://mxdcclient.jijiagames.com/v3client/build/791001093/8859/apppc/1266|791001093|0.0.0.52"
+        );
+        assert!(lines.contains(
+            &"mxdclassic\\Maplestory_Classic.exe|3|900150983CD24FB0D6963F7D28E17F72"
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// List builds from `since` upward (CW endpoints).
 pub fn list_builds_since(allow_insecure: bool, proxy: Option<&str>, since: u32) -> anyhow::Result<Vec<crate::cms::BuildInfo>> {
     crate::cms::with_config(CW_CONFIG, || {
@@ -83,9 +146,10 @@ pub fn list_builds_since(allow_insecure: bool, proxy: Option<&str>, since: u32) 
 }
 
 /// Download client files for the CW region.
-pub fn download_client(target_dir: &Path, wz_only: bool, filter: Option<&FileFilter>, allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>, purge_wz_files: bool) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn download_client(target_dir: &Path, wz_only: bool, filter: Option<&FileFilter>, allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>, purge_wz_files: bool, prefetched: Option<(u32, String)>) -> anyhow::Result<()> {
     crate::cms::with_config(CW_CONFIG, || {
-        crate::cms::download_client(target_dir, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)
+        crate::cms::download_client(target_dir, wz_only, filter, allow_insecure, proxy, build, purge_wz_files, prefetched)
     })
 }
 

@@ -1,3 +1,4 @@
+mod backup;
 mod cli;
 mod cms;
 mod cms_cw;
@@ -216,7 +217,7 @@ fn main() -> Result<()> {
 
     match cli.action()? {
         Action::Check => downloader::check(cli.region, file_filter.as_ref(), verbose, cli.json, cli.allow_insecure, proxy, cli.build, cli.build_since)?,
-        Action::Download(path) => downloader::download(
+        Action::Download { path, backup_build } => downloader::download(
             cli.region,
             &path,
             cli.download_wz_only,
@@ -224,6 +225,7 @@ fn main() -> Result<()> {
             cli.allow_insecure,
             proxy,
             cli.build,
+            backup_build,
             cli.purge_wz_files,
             cli.no_gui,
             cli.close_after_finishing,
@@ -232,6 +234,14 @@ fn main() -> Result<()> {
         Action::GetBitTorrent(output) => {
             downloader::get_bit_torrent(cli.region, output.as_deref(), cli.allow_insecure, proxy)?
         }
+        Action::SaveManifest(path) => {
+            downloader::save_manifest(cli.region, &path, cli.allow_insecure, proxy, cli.build)?
+        }
+        Action::GenerateManifest {
+            client_dir,
+            output,
+            build,
+        } => downloader::generate_manifest(cli.region, &client_dir, &output, build)?,
         Action::UpgradePathCheck { version, target } => {
             let code = crate::upgrade_path::run(
                 cli.region,

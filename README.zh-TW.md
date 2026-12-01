@@ -120,6 +120,37 @@
 ./cmsdl tms --download /path/to/tms/client --filter-regex=".wz$":"^Maple" --invert-filter
 ```
 
+### 儲存清單檔案
+儲存對應大區的清單檔案，方便檢視或在離線環境中使用：
+```bash
+./cmsdl cms --save-manifest /path/to/client_all_files_list.dat --build 1210
+./cmsdl cms_cw --save-manifest /path/to/cms_cw/manifest
+./cmsdl tms --save-manifest /path/to/productInfo.json
+./cmsdl tms_qa --save-manifest /path/to/tms_qa/manifest
+```
+
+`cms`/`cms_cw` 儲存的是 `client_all_files_list.dat`，可用 `--build` 指定版本（省略時使用最新版本）；`tms`/`tms_qa` 儲存的是 `productInfo.json`。當路徑是已存在的目錄（或以路徑分隔符結尾）時，檔案會以其原始檔名儲存到該目錄中。目標位置既有的同名檔案會被直接覆寫。
+
+### 重新產生清單檔案
+從已安裝的客戶端重新產生 `client_all_files_list.dat`，例如清單檔案被刪除後需要還原時：
+```bash
+./cmsdl cms --generate-manifest /path/to/cms/client --build 1210 -o client_all_files_list.dat
+./cmsdl cms_cw --generate-manifest /path/to/cms_cw/client --build 1266 -o manifest.dat
+```
+
+客戶端目錄為位置參數，`-o/--output` 為必填。`--build <NUMBER>` 同樣為必填，因為版本號只存在於清單檔頭中，請填入該客戶端下載時對應的版本。版本字串會從客戶端的 `LocalVersion3.xml` 讀取。對應大區資料目錄（CMS 為 `mxd`，CMS CW 為 `mxdclassic`）下的每個檔案都會寫入其大小與 MD5；補丁程式的 `DataBk` 備份目錄與 `.incomplete` 標記檔案會被略過。當 `-o` 是已存在的目錄（或以路徑分隔符結尾）時，`client_all_files_list.dat` 會寫入該目錄中。目標位置既有的同名檔案會被直接覆寫。
+
+### 從備份清單檔案下載
+如果官方清單介面無法使用（或某個版本已從官方清單中下架），可以搭配 `--use-backup` 使用鏡像的清單檔案下載：
+```bash
+./cmsdl cms --download /path/to/cms/client --use-backup --build 1256
+./cmsdl cms_cw --download /path/to/cms_cw/client --use-backup --build 1266
+./cmsdl tms --download /path/to/tms/client --use-backup --build 286
+./cmsdl tms_qa --download /path/to/tms/client --use-backup --build 287
+```
+
+清單檔案會從 `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/` 讀取（`cms`/`cms_cw` 為 `client_all_files_list.dat`，`tms`/`tms_qa` 為 `productInfo.json`）。所有大區在使用 `--use-backup` 時都必須提供 `--build <NUMBER>`，且必須是數字（不接受 `default`）。只有清單檔案來自鏡像，客戶端檔案仍依清單中記錄的位址下載。`--use-backup` 只能與 `--download` 一起使用。
+
 ### 升級路徑檢查
 在更新之前，可以先檢查更新到指定版本所需的增量更新檔是否比直接下載該版本的完整客戶端更小：
 ```bash

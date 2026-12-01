@@ -130,6 +130,37 @@ The client executable is kept current: when `MapleStory.exe` is missing, or is s
 ./cmsdl tms --patch latest /path/to/tms/client
 ```
 
+### Save a manifest
+Save the region's manifest file, for example for inspection or offline use:
+```bash
+./cmsdl cms --save-manifest /path/to/client_all_files_list.dat --build 1210
+./cmsdl cms_cw --save-manifest /path/to/cms_cw/manifest
+./cmsdl tms --save-manifest /path/to/productInfo.json
+./cmsdl tms_qa --save-manifest /path/to/tms_qa/manifest
+```
+
+For `cms`/`cms_cw` the saved file is `client_all_files_list.dat`; `--build` selects the build (the latest build is used when it is omitted). For `tms`/`tms_qa` the saved file is `productInfo.json`. When the path is an existing directory (or ends with a path separator) the file is written inside it under its own name. Any existing destination file is overwritten.
+
+### Generate a manifest
+Rebuild `client_all_files_list.dat` from an installed client, for example when the original manifest was deleted:
+```bash
+./cmsdl cms --generate-manifest /path/to/cms/client --build 1210 -o client_all_files_list.dat
+./cmsdl cms_cw --generate-manifest /path/to/cms_cw/client --build 1266 -o manifest.dat
+```
+
+The client directory is the positional argument and `-o/--output` is required. `--build <NUMBER>` is required because the build number only exists in the manifest header, so pass the build the client was downloaded from. The version is read from the client's `LocalVersion3.xml`. Every file under the region's data directory (`mxd` for CMS, `mxdclassic` for CMS CW) is listed with its size and MD5; the patcher's `DataBk` backup and `.incomplete` sidecars are skipped. When `-o` is an existing directory (or ends with a path separator), `client_all_files_list.dat` is written inside it. Any existing destination file is overwritten.
+
+### Download from the backup manifest
+If the official manifest endpoint is unavailable (or a build is no longer listed), download using the mirrored manifest with `--use-backup`:
+```bash
+./cmsdl cms --download /path/to/cms/client --use-backup --build 1256
+./cmsdl cms_cw --download /path/to/cms_cw/client --use-backup --build 1266
+./cmsdl tms --download /path/to/tms/client --use-backup --build 286
+./cmsdl tms_qa --download /path/to/tms/client --use-backup --build 287
+```
+
+The manifest is read from `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/` (`client_all_files_list.dat` for `cms`/`cms_cw`, `productInfo.json` for `tms`/`tms_qa`). `--build <NUMBER>` is mandatory with `--use-backup` for every region, and must be numeric (`default` is not accepted). Only the manifest comes from the mirror; client files are downloaded from the URLs recorded in it. `--use-backup` is only valid with `--download`.
+
 ### Upgrade path check
 Before patching, check whether the incremental patches needed to reach a version are actually smaller than downloading the full client for that version:
 ```bash

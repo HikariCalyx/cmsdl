@@ -122,6 +122,12 @@ pub fn get_product_info(agent: &ureq::Agent, qa: bool) -> Result<ProductInfo> {
     serde_json::from_slice(&bytes).context("failed to parse TMS product manifest")
 }
 
+/// Fetch the raw product manifest bytes (`productInfo.json`).
+pub fn get_product_info_bytes(allow_insecure: bool, proxy: Option<&str>, qa: bool) -> Result<Vec<u8>> {
+    let agent = crate::net::agent(allow_insecure, proxy);
+    http_get_bytes(&agent, product_info_url(qa)).context("failed to fetch TMS product manifest")
+}
+
 /// Fetch the product manifest and summarize it.
 pub fn get_product_info_summary(
     allow_insecure: bool,
@@ -433,6 +439,7 @@ fn purge_dir_recursive_tms(
 /// `MapleStory.exe` is handled specially: the standalone executable hotfix
 /// (`ExePatch.dat`) published for the installed version is preferred over the
 /// manifest's pristine copy. See [`plan_client_exe`].
+#[allow(clippy::too_many_arguments)]
 pub fn download_client(
     target_dir: &Path,
     wz_only: bool,
@@ -441,6 +448,7 @@ pub fn download_client(
     proxy: Option<&str>,
     purge_wz_files: bool,
     qa: bool,
+    prefetched: Option<ProductInfo>,
 ) -> Result<()> {
     // A shared HTTP agent with a read timeout, so a connection that stops
     // delivering data surfaces as an error (instead of hanging forever) and can
@@ -451,7 +459,12 @@ pub fn download_client(
         .timeout_connect(CONNECT_TIMEOUT)
         .build();
 
-    let info = get_product_info(&agent, qa)?;
+    // A manifest from the backup mirror (`--use-backup`) replaces the official
+    // fetch; file URLs still come from the manifest itself.
+    let info = match prefetched {
+        Some(info) => info,
+        None => get_product_info(&agent, qa)?,
+    };
     println!(
         "latest version: {} ({}); declared install size: {:.2} GB. starting download.",
         info.version,

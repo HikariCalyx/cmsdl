@@ -691,16 +691,7 @@ fn read_installed_version(target_dir: &Path) -> Option<String> {
 
 /// Parse the installed version from `<target>/mxd/LocalVersion3.xml`, if any.
 pub(crate) fn read_version_from_local_xml(target_dir: &Path) -> Option<String> {
-    let dd = crate::cms::data_dir();
-    let path = target_dir.join(dd).join("LocalVersion3.xml");
-    let contents = std::fs::read_to_string(path).ok()?;
-    let zone = crate::cms::config().zone_tag;
-    let tag = format!("<{zone}>");
-    let start = contents.find(&tag)? + tag.len();
-    let end = contents.find(&format!("</{zone}>"))?;
-    let json: serde_json::Value = serde_json::from_str(&contents[start..end]).ok()?;
-    let v = json.get("version")?.get("v")?.as_str()?.to_owned();
-    if v.is_empty() { None } else { Some(v) }
+    crate::cms::read_local_client_version(target_dir)
 }
 
 /// Write the installed `version` and `version_view` to

@@ -11,6 +11,12 @@ use crate::tms;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Manifest file name served for the CMS/CMS CW regions.
+const CMS_MANIFEST_FILE_NAME: &str = "client_all_files_list.dat";
+
+/// Manifest file name served for the TMS/TMS QA regions.
+const TMS_MANIFEST_FILE_NAME: &str = "productInfo.json";
+
 /// Check for available updates from the given region.
 ///
 /// When a `filter` is supplied the displayed file count and total size reflect
@@ -304,13 +310,17 @@ pub fn download(
     allow_insecure: bool,
     proxy: Option<&str>,
     build: Option<cms::BuildSelection>,
+    backup_build: Option<u32>,
     purge_wz_files: bool,
     no_gui: bool,
     close_after_finishing: bool,
     maint_id: Option<u64>,
 ) -> Result<()> {
-    if build.is_some() && region != Region::Cms && region != Region::CmsCw {
-        bail!("--build is only supported for region 'cms' (or 'cms_cw')");
+    if build.is_some()
+        && !matches!(region, Region::Cms | Region::CmsCw)
+        && backup_build.is_none()
+    {
+        bail!("--build is only supported for region 'cms' (or 'cms_cw'), or with --use-backup");
     }
     if region == Region::CmsCw && wz_only {
         bail!("--download-wz-only is not supported for region 'cms_cw'");
@@ -331,6 +341,7 @@ pub fn download(
             allow_insecure,
             proxy,
             build,
+            backup_build,
             purge_wz_files,
             close_after_finishing,
             maint_id,
@@ -342,7 +353,17 @@ pub fn download(
         path.display()
     );
 
-    run_download_core(region, path, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)
+    run_download_core(
+        region,
+        path,
+        wz_only,
+        filter,
+        allow_insecure,
+        proxy,
+        build,
+        backup_build,
+        purge_wz_files,
+    )
 }
 
 /// Perform the actual client download: create the target directory, drop an
@@ -358,6 +379,7 @@ pub(crate) fn run_download_core(
     allow_insecure: bool,
     proxy: Option<&str>,
     build: Option<cms::BuildSelection>,
+    backup_build: Option<u32>,
     purge_wz_files: bool,
 ) -> Result<()> {
     // Prevent the system from sleeping while downloading.
@@ -372,6 +394,19 @@ pub(crate) fn run_download_core(
         crate::plog!("warning: target drive is a mechanical hard disk (HDD); download may be slower than on an SSD.");
     }
 
+    if let Some(number) = backup_build {
+        let message = format!(
+            "using the backup manifest for build {number} ({}).",
+            crate::backup::BACKUP_BASE_URL
+        );
+        if crate::progress::dl_active() {
+            // GUI download: the console is hidden, so record it in the log.
+            crate::progress::dl_log(&message);
+        } else {
+            println!("{message}");
+        }
+    }
+
     // Create a sentinel file that signals an in-progress or incomplete download.
     // It is removed only on success, so a leftover file indicates a failed run.
     let sentinel = path.join(format!(".incomplete_{region}"));
@@ -379,17 +414,75 @@ pub(crate) fn run_download_core(
         .with_context(|| format!("failed to create sentinel file {}", sentinel.display()))?;
 
     match region {
-        Region::Cms => cms::download_client(path, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)?,
-        Region::CmsCw => cms_cw::download_client(path, wz_only, filter, allow_insecure, proxy, build, purge_wz_files)?,
-        region @ (Region::Tms | Region::TmsQa) => tms::download_client(
-            path,
-            wz_only,
-            filter,
-            allow_insecure,
-            proxy,
-            purge_wz_files,
-            region.is_tms_qa(),
-        )?,
+        Region::Cms => {
+            let prefetched = match backup_build {
+                Some(number) => Some((
+                    number,
+                    crate::backup::fetch_client_file_list(
+                        region,
+                        number,
+                        allow_insecure,
+                        proxy,
+                    )?,
+                )),
+                None => None,
+            };
+            cms::download_client(
+                path,
+                wz_only,
+                filter,
+                allow_insecure,
+                proxy,
+                build,
+                purge_wz_files,
+                prefetched,
+            )?
+        }
+        Region::CmsCw => {
+            let prefetched = match backup_build {
+                Some(number) => Some((
+                    number,
+                    crate::backup::fetch_client_file_list(
+                        region,
+                        number,
+                        allow_insecure,
+                        proxy,
+                    )?,
+                )),
+                None => None,
+            };
+            cms_cw::download_client(
+                path,
+                wz_only,
+                filter,
+                allow_insecure,
+                proxy,
+                build,
+                purge_wz_files,
+                prefetched,
+            )?
+        }
+        region @ (Region::Tms | Region::TmsQa) => {
+            let prefetched = match backup_build {
+                Some(number) => Some(crate::backup::fetch_product_info(
+                    region,
+                    number,
+                    allow_insecure,
+                    proxy,
+                )?),
+                None => None,
+            };
+            tms::download_client(
+                path,
+                wz_only,
+                filter,
+                allow_insecure,
+                proxy,
+                purge_wz_files,
+                region.is_tms_qa(),
+                prefetched,
+            )?
+        }
         Region::Manual => {
             bail!("--download with 'manual' requires a URL; use `cmsdl manual --download <url> <dir>`")
         }
@@ -424,6 +517,102 @@ pub fn get_bit_torrent(
     }
 
     Ok(())
+}
+
+/// Save the region's manifest file to `path`.
+///
+/// `cms` and `cms_cw` save `client_all_files_list.dat`, with the build chosen
+/// by `build` (the latest build when `None`); `tms` and `tms_qa` save
+/// `productInfo.json`. When `path` is an existing directory (or ends with a
+/// path separator) the file keeps its own name inside it. Any existing
+/// destination file is overwritten.
+pub fn save_manifest(
+    region: Region,
+    path: &Path,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<cms::BuildSelection>,
+) -> Result<()> {
+    if build.is_some() && region != Region::Cms && region != Region::CmsCw {
+        bail!("--build is only supported for region 'cms' (or 'cms_cw')");
+    }
+
+    println!("cmsdl {VERSION}: saving manifest for region '{region}'.");
+
+    let (file_name, bytes): (&str, Vec<u8>) = match region {
+        Region::Cms => (
+            CMS_MANIFEST_FILE_NAME,
+            cms::get_client_file_list_contents(allow_insecure, proxy, build)?.into_bytes(),
+        ),
+        Region::CmsCw => (
+            CMS_MANIFEST_FILE_NAME,
+            cms_cw::get_client_file_list_contents(allow_insecure, proxy, build)?.into_bytes(),
+        ),
+        region @ (Region::Tms | Region::TmsQa) => (
+            TMS_MANIFEST_FILE_NAME,
+            tms::get_product_info_bytes(allow_insecure, proxy, region.is_tms_qa())?,
+        ),
+        Region::Manual => {
+            bail!("--save-manifest is not supported for 'manual'")
+        }
+    };
+
+    let dest = resolve_manifest_output(path, file_name);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    std::fs::write(&dest, &bytes)
+        .with_context(|| format!("failed to write manifest to {}", dest.display()))?;
+
+    println!("saved {} ({} bytes) to {}", file_name, bytes.len(), dest.display());
+    Ok(())
+}
+
+/// Regenerate the CMS/CMS CW client file list from a local client directory.
+///
+/// The output path may be an existing directory (or end with a path separator),
+/// in which case `client_all_files_list.dat` is written inside it. Any existing
+/// destination file is overwritten.
+pub fn generate_manifest(
+    region: Region,
+    client_dir: &Path,
+    output: &Path,
+    build: u32,
+) -> Result<()> {
+    let dest = resolve_manifest_output(output, CMS_MANIFEST_FILE_NAME);
+
+    println!(
+        "cmsdl {VERSION}: generating manifest for region '{region}' from '{}'.",
+        client_dir.display()
+    );
+
+    match region {
+        Region::Cms => cms::generate_manifest(client_dir, build, &dest)?,
+        Region::CmsCw => cms_cw::generate_manifest(client_dir, build, &dest)?,
+        _ => bail!("--generate-manifest is only supported for region 'cms' or 'cms_cw'"),
+    }
+
+    Ok(())
+}
+
+/// Resolve the destination for a saved manifest.
+///
+/// A path that is an existing directory, or that ends with a path separator, is
+/// treated as a directory and the manifest keeps its own name inside it.
+/// Otherwise the path is taken as the full destination file path.
+fn resolve_manifest_output(path: &Path, file_name: &str) -> std::path::PathBuf {
+    let ends_with_separator = {
+        let s = path.to_string_lossy();
+        s.ends_with('/') || s.ends_with('\\')
+    };
+    if path.is_dir() || ends_with_separator {
+        path.join(file_name)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// List the published incremental patches for the given region.
@@ -629,7 +818,7 @@ fn patch_apply_cms(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::Cms, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(Region::Cms, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
         create_shortcut(Region::Cms, target, lrhook, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             crate::cms_patch::launch_client(target, lrhook)?;
@@ -685,7 +874,7 @@ fn patch_apply_cms_cw(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
         create_shortcut(Region::CmsCw, target, false, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             cms_cw::launch_client(target)?;
@@ -741,7 +930,7 @@ fn patch_apply_tms(
         );
         // Clean up any leftover repair sentinel too.
         let _ = std::fs::remove_file(target.join("Data/.incomplete"));
-        download(region, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
         return Ok(());
     }
 
@@ -757,7 +946,7 @@ fn patch_apply_tms(
         );
         // Remove the sentinel now so the full download won't trip over it.
         let _ = std::fs::remove_file(&repair_sentinel);
-        download(region, target, false, None, allow_insecure, proxy, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
         return Ok(());
     }
 

@@ -542,6 +542,218 @@ pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, buil
     Ok(info)
 }
 
+/// Fetch the raw `client_all_files_list.dat` contents for the selected build.
+///
+/// See [`get_client_file_list_info`] for the meaning of `build`.
+pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<String> {
+    let agent = crate::net::agent(allow_insecure, proxy);
+    let challenge_code = get_challenge_key(&agent).context("failed to obtain challenge code")?;
+
+    let (_, contents) = fetch_build_and_contents(&agent, &challenge_code, build)?;
+    Ok(contents)
+}
+
+/// Regenerate a `client_all_files_list.dat` from the files installed under
+/// `client_dir`, using the active region configuration.
+pub fn generate_manifest(client_dir: &Path, build: u32, out_path: &Path) -> Result<()> {
+    generate_manifest_with(client_dir, build, out_path, &config())
+}
+
+/// Regenerate a client file list using an explicit `cfg`.
+///
+/// Every regular file under `<client_dir>/<data_dir>` is listed as
+/// `<data_dir>\<relative path>|<size>|<UPPERCASE MD5>`, prefixed with the
+/// header `<download host><build path><build>|<product id>|<version>`. The
+/// version is read from the client's `LocalVersion3.xml`; the patcher's
+/// `DataBk` directory and `.incomplete` sidecars are skipped.
+pub(crate) fn generate_manifest_with(
+    client_dir: &Path,
+    build: u32,
+    out_path: &Path,
+    cfg: &CmsConfig,
+) -> Result<()> {
+    let data_root = client_dir.join(cfg.data_dir);
+    if !data_root.is_dir() {
+        bail!(
+            "'{}' is not a {} client directory: '{}' was not found",
+            client_dir.display(),
+            cfg.region_label,
+            data_root.display()
+        );
+    }
+
+    let version = read_local_client_version_with(client_dir, cfg).ok_or_else(|| {
+        anyhow!(
+            "failed to read the client version from '{}'; the client directory \
+             must contain a downloaded client",
+            data_root.join("LocalVersion3.xml").display()
+        )
+    })?;
+
+    let mut files = Vec::new();
+    walk_manifest_files(&data_root, true, client_dir, &mut files)?;
+    if files.is_empty() {
+        bail!("no files found under '{}'", data_root.display());
+    }
+
+    // Do not list the manifest itself when it is written inside the client tree
+    // and already exists there.
+    if let Ok(out_canon) = out_path.canonicalize() {
+        files.retain(|f| {
+            f.path
+                .canonicalize()
+                .map(|p| p != out_canon)
+                .unwrap_or(true)
+        });
+    }
+
+    files.sort_by(|a, b| {
+        a.rel
+            .to_ascii_lowercase()
+            .cmp(&b.rel.to_ascii_lowercase())
+            .then_with(|| a.rel.cmp(&b.rel))
+    });
+
+    let header = format!(
+        "{}{}{build}|{}|{version}",
+        cfg.download_host, cfg.client_file_list_path_prefix, cfg.product_id
+    );
+
+    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    let pb = ProgressBar::new(total_bytes);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "  [{elapsed_precise}] [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({binary_bytes_per_sec})",
+        )
+        .unwrap()
+        .progress_chars("=>-"),
+    );
+    pb.enable_steady_tick(Duration::from_millis(120));
+
+    let mut contents = String::with_capacity(64 + files.len() * 96);
+    contents.push_str(&header);
+    contents.push('\n');
+    for file in &files {
+        let md5 = md5_file_with(&file.path, |n| pb.inc(n))
+            .with_context(|| format!("failed to hash {}", file.rel))?;
+        contents.push_str(&file.rel);
+        contents.push('|');
+        contents.push_str(&file.size.to_string());
+        contents.push('|');
+        contents.push_str(&md5.to_ascii_uppercase());
+        contents.push('\n');
+    }
+    pb.finish_and_clear();
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    std::fs::write(out_path, contents.as_bytes())
+        .with_context(|| format!("failed to write manifest to {}", out_path.display()))?;
+
+    println!(
+        "wrote {} file entries to {}",
+        files.len(),
+        out_path.display()
+    );
+    Ok(())
+}
+
+/// A file discovered while regenerating a client file list.
+struct ManifestSource {
+    /// Absolute or client-relative path used to read the file.
+    path: PathBuf,
+    /// Manifest path with backslashes, relative to `client_dir`
+    /// (e.g. `mxd\Data\Base\Base.wz`).
+    rel: String,
+    size: u64,
+}
+
+/// Recursively collect the files under `dir`, skipping the patcher's `DataBk`
+/// backup (directly under the data directory) and `.incomplete` sidecars.
+fn walk_manifest_files(
+    dir: &Path,
+    is_data_root: bool,
+    client_dir: &Path,
+    out: &mut Vec<ManifestSource>,
+) -> Result<()> {
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to read directory {}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+
+        if file_type.is_dir() {
+            if is_data_root && name.eq_ignore_ascii_case("DataBk") {
+                continue;
+            }
+            walk_manifest_files(&entry.path(), false, client_dir, out)?;
+        } else if file_type.is_file() {
+            if name.starts_with(".incomplete") {
+                continue;
+            }
+            let path = entry.path();
+            let size = entry
+                .metadata()
+                .with_context(|| format!("failed to read metadata of {}", path.display()))?
+                .len();
+            let rel = path
+                .strip_prefix(client_dir)
+                .with_context(|| format!("failed to resolve path of {}", path.display()))?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\\");
+            out.push(ManifestSource { path, rel, size });
+        }
+    }
+
+    Ok(())
+}
+
+/// Read the client version (`version.v`) from
+/// `<client_dir>/<data_dir>/LocalVersion3.xml` using the given configuration.
+pub(crate) fn read_local_client_version_with(
+    client_dir: &Path,
+    cfg: &CmsConfig,
+) -> Option<String> {
+    let path = client_dir
+        .join(cfg.data_dir)
+        .join("LocalVersion3.xml");
+    let contents = std::fs::read_to_string(path).ok()?;
+    parse_version_from_local_xml(&contents, cfg.zone_tag)
+}
+
+/// Read the client version (`version.v`) from the active region's
+/// `<client_dir>/<data_dir>/LocalVersion3.xml`.
+pub(crate) fn read_local_client_version(client_dir: &Path) -> Option<String> {
+    read_local_client_version_with(client_dir, &config())
+}
+
+/// Extract `<zone>{"version":{"v":"..."}}</zone>` from a `LocalVersion3.xml`.
+fn parse_version_from_local_xml(contents: &str, zone: &str) -> Option<String> {
+    let tag = format!("<{zone}>");
+    let start = contents.find(&tag)? + tag.len();
+    let end = contents[start..].find(&format!("</{zone}>"))? + start;
+    let json: serde_json::Value = serde_json::from_str(&contents[start..end]).ok()?;
+    let version = json.get("version")?.get("v")?.as_str()?.to_owned();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
+}
+
 /// Download and parse the client file list, returning both the summary and the
 /// full list of `(forward-slash path, size)` pairs for every file entry.
 ///
@@ -1251,6 +1463,12 @@ fn md5_utf16le_upper(input: &str) -> String {
 
 /// Compute the lowercase hex MD5 of a file's contents, streaming from disk.
 fn md5_file(path: &Path) -> Result<String> {
+    md5_file_with(path, |_| {})
+}
+
+/// Compute the lowercase hex MD5 of a file's contents, invoking `on_read` with
+/// the number of bytes read after each block.
+fn md5_file_with(path: &Path, mut on_read: impl FnMut(u64)) -> Result<String> {
     use std::io::Read;
 
     let mut file =
@@ -1263,6 +1481,7 @@ fn md5_file(path: &Path) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+        on_read(n as u64);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -1291,6 +1510,7 @@ fn is_up_to_date(path: &Path, entry: &FileEntry) -> Result<bool> {
 /// [`create_shortcuts`]). When `skip_create_shortcut` is set, the desktop and
 /// Start Menu shortcuts are skipped, but the one next to the cmsdl binary is
 /// still created.
+#[allow(clippy::too_many_arguments)]
 pub fn download_client(
     target_dir: &Path,
     wz_only: bool,
@@ -1299,6 +1519,7 @@ pub fn download_client(
     proxy: Option<&str>,
     build: Option<BuildSelection>,
     purge_wz_files: bool,
+    prefetched: Option<(u32, String)>,
 ) -> Result<()> {
     // A shared HTTP agent with a read timeout, so a connection that stops
     // delivering data surfaces as an error (instead of hanging forever) and can
@@ -1316,11 +1537,17 @@ pub fn download_client(
     let challenge = get_challenge_key(&agent).context("failed to obtain challenge code")?;
 
     // Step 2: resolve the build number (discover the latest, or use the one
-    // provided via --build), then fetch its file list.
-    if build.is_none() {
-        println!("scanning for the latest build version...");
-    }
-    let (number, contents) = fetch_build_and_contents(&agent, &challenge, build)?;
+    // provided via --build), then fetch its file list. A manifest fetched from
+    // the backup mirror (`--use-backup`) replaces the official fetch.
+    let (number, contents) = match prefetched {
+        Some((number, contents)) => (number, contents),
+        None => {
+            if build.is_none() {
+                println!("scanning for the latest build version...");
+            }
+            fetch_build_and_contents(&agent, &challenge, build)?
+        }
+    };
 
     let mut lines = contents.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().context("client file list is empty")?;
@@ -2740,6 +2967,100 @@ mod tests {
                         mxd\\bdvid64.dll|8432048|02D3A68F0F7EE2DEFEE6C315DC2F873E\n";
         assert_eq!(parse_client_number_from_header(contents), Some(961));
         assert_eq!(parse_client_number_from_header(""), None);
+    }
+
+    /// Create a scratch client directory for manifest-generation tests.
+    fn manifest_test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cmsdl_generate_manifest_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn generates_manifest_from_local_client() {
+        let root = manifest_test_root("cms");
+        let mxd = root.join("mxd");
+        std::fs::create_dir_all(mxd.join("Data").join("Base")).unwrap();
+        std::fs::create_dir_all(mxd.join("DataBk")).unwrap();
+        std::fs::write(
+            mxd.join("LocalVersion3.xml"),
+            r#"<?xmlversion="1.0"encoding="utf-8"?><Root><zone5_8848_v3>{"product_name":"zone5_8848_v3","version":{"v":"0.0.0.38","view":"V229.6"}}</zone5_8848_v3></Root>"#,
+        )
+        .unwrap();
+        std::fs::write(mxd.join("MapleStory.exe"), b"abc").unwrap();
+        std::fs::write(mxd.join("Data").join("Base").join("Base.wz"), b"hello").unwrap();
+        // Patcher artifacts that must not appear in the manifest.
+        std::fs::write(mxd.join("DataBk").join("old.wz"), b"old").unwrap();
+        std::fs::write(mxd.join("Data").join(".incomplete"), b"x").unwrap();
+
+        let out = root.join("out").join("client_all_files_list.dat");
+        generate_manifest_with(&root, 1210, &out, &CMS_CONFIG).unwrap();
+        let contents = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+
+        assert_eq!(
+            lines[0],
+            "https://mxdver0.jijiagames.com/v3client/build/5/8848/apppc/1210|5|0.0.0.38"
+        );
+        assert!(lines.contains(&"mxd\\MapleStory.exe|3|900150983CD24FB0D6963F7D28E17F72"));
+        assert!(lines.contains(
+            &"mxd\\Data\\Base\\Base.wz|5|5D41402ABC4B2A76B9719D911017C592"
+        ));
+        assert!(!contents.contains("DataBk"));
+        assert!(!contents.contains(".incomplete"));
+
+        // The result must be consumable as a normal client file list.
+        assert_eq!(parse_client_number_from_header(&contents), Some(1210));
+        let (info, entries) = parse_client_file_list_with_paths(&contents).unwrap();
+        assert_eq!(info.version, "0.0.0.38");
+        assert_eq!(info.file_count, 3);
+        assert!(entries
+            .iter()
+            .any(|(path, size)| path == "mxd/Data/Base/Base.wz" && *size == 5));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_the_output_file_when_inside_the_client_tree() {
+        let root = manifest_test_root("self");
+        let mxd = root.join("mxd");
+        std::fs::create_dir_all(&mxd).unwrap();
+        std::fs::write(
+            mxd.join("LocalVersion3.xml"),
+            r#"<Root><zone5_8848_v3>{"version":{"v":"0.0.0.38"}}</zone5_8848_v3></Root>"#,
+        )
+        .unwrap();
+        let out = mxd.join("generated.dat");
+        std::fs::write(&out, b"stale manifest").unwrap();
+
+        generate_manifest_with(&root, 1210, &out, &CMS_CONFIG).unwrap();
+        let contents = std::fs::read_to_string(&out).unwrap();
+
+        assert!(!contents.contains("generated.dat"));
+        assert!(contents.contains("mxd\\LocalVersion3.xml|"));
+    }
+
+    #[test]
+    fn generate_manifest_requires_local_version() {
+        let root = manifest_test_root("no_version");
+        std::fs::create_dir_all(root.join("mxd")).unwrap();
+        std::fs::write(root.join("mxd").join("MapleStory.exe"), b"abc").unwrap();
+
+        let err = generate_manifest_with(
+            &root,
+            1210,
+            &root.join("out.dat"),
+            &CMS_CONFIG,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("LocalVersion3.xml"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

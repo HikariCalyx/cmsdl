@@ -8,7 +8,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 #[command(group(
     ArgGroup::new("action")
         .required(true)
-        .args(["check", "download", "get_bit_torrent", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check"]),
+        .args(["check", "download", "get_bit_torrent", "save_manifest", "generate_manifest", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check"]),
 ))]
 pub struct Cli {
     /// The region to operate on (case-insensitive).
@@ -30,10 +30,48 @@ pub struct Cli {
     #[arg(long)]
     pub get_bit_torrent: bool,
 
-    /// Destination for --get-bit-torrent (a file path or an existing directory).
-    /// Defaults to the torrent's own name in the current directory.
+    /// Destination for --get-bit-torrent or --generate-manifest (a file path or
+    /// an existing directory). For --get-bit-torrent it defaults to the
+    /// torrent's own name in the current directory; --generate-manifest
+    /// requires it.
     #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<PathBuf>,
+
+    /// Save the region's manifest file to the given path.
+    ///
+    /// For `cms` and `cms_cw` this saves `client_all_files_list.dat`; use
+    /// `--build` to select a build (the latest build is used otherwise). For
+    /// `tms` and `tms_qa` this saves `productInfo.json`. When the path is an
+    /// existing directory the file is written inside it under its own name.
+    /// Any existing destination file is overwritten.
+    #[arg(long, value_name = "PATH")]
+    pub save_manifest: Option<PathBuf>,
+
+    /// Regenerate the CMS client file list (`client_all_files_list.dat`) from a
+    /// local client directory, writing the result to `--output`.
+    ///
+    /// Only supported for `cms` and `cms_cw`. The client directory is given as
+    /// the positional argument. `--build <NUMBER>` is required because the
+    /// build number only exists in the manifest header (it cannot be derived
+    /// from the installed files). The version is read from the client's
+    /// `LocalVersion3.xml`; files under the data directory are listed with
+    /// their size and MD5. `DataBk` and `.incomplete` patcher artifacts are
+    /// skipped.
+    #[arg(long)]
+    pub generate_manifest: bool,
+
+    /// Download the client from the backup manifest mirror instead of the
+    /// region's official manifest endpoint.
+    ///
+    /// The manifest is read from
+    /// `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/`
+    /// (`client_all_files_list.dat` for `cms`/`cms_cw`, `productInfo.json` for
+    /// `tms`/`tms_qa`). `--build <NUMBER>` is required (and must be numeric)
+    /// because the build number selects the mirrored manifest. Only the
+    /// manifest comes from the mirror; client files are downloaded from the
+    /// URLs recorded in it.
+    #[arg(long)]
+    pub use_backup: bool,
 
     /// Operate on incremental patches for the region.
     ///
@@ -46,7 +84,8 @@ pub struct Cli {
     #[arg(long, value_name = "VERSION|list")]
     pub patch: Option<String>,
 
-    /// Client directory to download or patch (used with `--download`, or `--patch <version>`).
+    /// Client directory to download, patch, or generate a manifest from
+    /// (used with `--download`, `--patch <version>`, or `--generate-manifest`).
     #[arg(value_name = "CLIENT_DIR")]
     pub patch_target: Option<PathBuf>,
 
@@ -232,11 +271,17 @@ pub struct Cli {
 
     /// Use a specific build number or the launcher's default build.
     ///
-    /// Only valid with `--download` and `--check` for the `cms` (or `cms_cw`)
+    /// Only valid with `--download`, `--check`, and `--save-manifest` for the
+    /// `cms` (or `cms_cw`) region, and with `--download --use-backup` for any
     /// region. Pass `default` to download the build advertised by the
     /// launcher's initial file list, or a numeric build to fetch that manifest
     /// directly; an error is returned if the build does not exist on the
     /// server.
+    ///
+    /// Required with `--generate-manifest`, and must be numeric (e.g.
+    /// `--build 1210`), because the build number is only recorded in the
+    /// manifest header. Also required (and numeric) with `--use-backup`, where
+    /// it selects the mirrored manifest.
     #[arg(long, value_name = "NUMBER|default")]
     pub build: Option<crate::cms::BuildSelection>,
 
@@ -328,7 +373,11 @@ pub enum PatchAction {
 #[derive(Debug)]
 pub enum Action {
     Check,
-    Download(PathBuf),
+    Download {
+        path: PathBuf,
+        /// Backup-mirror build number when `--use-backup` is set.
+        backup_build: Option<u32>,
+    },
     /// Manual single-file download: URL, target directory, custom output filename.
     ManualDownload {
         url: String,
@@ -336,6 +385,15 @@ pub enum Action {
         output: Option<PathBuf>,
     },
     GetBitTorrent(Option<PathBuf>),
+    /// Save the region's manifest file to the given path.
+    SaveManifest(PathBuf),
+    /// Regenerate a `client_all_files_list.dat` from a local client directory
+    /// for the given CMS build.
+    GenerateManifest {
+        client_dir: PathBuf,
+        output: PathBuf,
+        build: u32,
+    },
     Patch(PatchAction),
     CreateShortcut(PathBuf),
     CreatePatch {
@@ -365,6 +423,25 @@ impl Cli {
             );
         }
 
+        if self.use_backup {
+            if self.download.is_none() {
+                anyhow::bail!("--use-backup is only supported with --download");
+            }
+            if self.region == Region::Manual {
+                anyhow::bail!("--use-backup is not supported for region 'manual'");
+            }
+            match self.build {
+                Some(crate::cms::BuildSelection::Specific(_)) => {}
+                Some(crate::cms::BuildSelection::Default) => anyhow::bail!(
+                    "--use-backup requires a numeric --build (e.g. --build 1256); \
+                     'default' cannot be resolved from the backup mirror"
+                ),
+                None => anyhow::bail!(
+                    "--use-backup requires --build <NUMBER> (e.g. --build 1256)"
+                ),
+            }
+        }
+
         let action = if self.check {
             Action::Check
         } else if let Some(arg) = &self.download {
@@ -381,10 +458,69 @@ impl Cli {
                     output: self.output.as_deref().map(sanitize_path),
                 }
             } else {
-                Action::Download(sanitize_path(Path::new(arg)))
+                let backup_build = if self.use_backup {
+                    match self.build {
+                        Some(crate::cms::BuildSelection::Specific(number)) => Some(number),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Action::Download {
+                    path: sanitize_path(Path::new(arg)),
+                    backup_build,
+                }
             }
         } else if self.get_bit_torrent {
             Action::GetBitTorrent(self.output.as_deref().map(sanitize_path))
+        } else if let Some(path) = &self.save_manifest {
+            if self.region == Region::Manual {
+                anyhow::bail!(
+                    "--save-manifest is not supported for region 'manual'; \
+                     use `cmsdl cms[_cw] --save-manifest <PATH>` or \
+                     `cmsdl tms[_qa] --save-manifest <PATH>`"
+                );
+            }
+            Action::SaveManifest(sanitize_path(path))
+        } else if self.generate_manifest {
+            if !matches!(self.region, Region::Cms | Region::CmsCw) {
+                anyhow::bail!(
+                    "--generate-manifest is only supported for region 'cms' or 'cms_cw'"
+                );
+            }
+            let client_dir = self.patch_target.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--generate-manifest requires a client directory, e.g. \
+                     `cmsdl cms --generate-manifest /path/to/client --build 1210 -o manifest.dat`"
+                )
+            })?;
+            let output = self.output.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--generate-manifest requires an output path, e.g. \
+                     `cmsdl cms --generate-manifest /path/to/client --build 1210 -o manifest.dat`"
+                )
+            })?;
+            let build = match self.build {
+                Some(crate::cms::BuildSelection::Specific(number)) => number,
+                Some(crate::cms::BuildSelection::Default) => {
+                    anyhow::bail!(
+                        "--generate-manifest requires a numeric --build (e.g. --build 1210); \
+                         'default' needs the launcher's file list and cannot be resolved offline"
+                    );
+                }
+                None => {
+                    anyhow::bail!(
+                        "--generate-manifest requires --build <NUMBER> \
+                         (the build number only exists in the manifest header), \
+                         e.g. --build 1210"
+                    );
+                }
+            };
+            Action::GenerateManifest {
+                client_dir: sanitize_path(&client_dir),
+                output: sanitize_path(&output),
+                build,
+            }
         } else if let Some(path) = &self.create_shortcut {
             if self.region.is_tms() {
                 anyhow::bail!(
@@ -517,12 +653,174 @@ fn is_bare_drive_spec(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Region};
+    use super::{Action, Cli, Region};
     use clap::Parser;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_tms_qa_region() {
         let cli = Cli::try_parse_from(["cmsdl", "tms_qa", "--check"]).unwrap();
         assert_eq!(cli.region, Region::TmsQa);
+    }
+
+    #[test]
+    fn parses_save_manifest_action() {
+        let cli = Cli::try_parse_from([
+            "cmsdl",
+            "cms",
+            "--save-manifest",
+            "out/client_all_files_list.dat",
+            "--build",
+            "1210",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.save_manifest,
+            Some(PathBuf::from("out/client_all_files_list.dat"))
+        );
+        match cli.action().unwrap() {
+            Action::SaveManifest(path) => {
+                assert_eq!(path, PathBuf::from("out/client_all_files_list.dat"))
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_save_manifest_for_manual() {
+        let cli =
+            Cli::try_parse_from(["cmsdl", "manual", "--save-manifest", "productInfo.json"])
+                .unwrap();
+        assert!(cli.action().is_err());
+    }
+
+    #[test]
+    fn parses_generate_manifest_action() {
+        let cli = Cli::try_parse_from([
+            "cmsdl",
+            "cms",
+            "--generate-manifest",
+            "/path/to/client",
+            "--build",
+            "1210",
+            "-o",
+            "manifest.dat",
+        ])
+        .unwrap();
+        match cli.action().unwrap() {
+            Action::GenerateManifest {
+                client_dir,
+                output,
+                build,
+            } => {
+                assert_eq!(client_dir, PathBuf::from("/path/to/client"));
+                assert_eq!(output, PathBuf::from("manifest.dat"));
+                assert_eq!(build, 1210);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generate_manifest_requires_a_numeric_build() {
+        let no_build =
+            Cli::try_parse_from(["cmsdl", "cms", "--generate-manifest", "/c", "-o", "m.dat"])
+                .unwrap();
+        assert!(no_build.action().is_err());
+
+        let default_build = Cli::try_parse_from([
+            "cmsdl",
+            "cms",
+            "--generate-manifest",
+            "/c",
+            "-o",
+            "m.dat",
+            "--build",
+            "default",
+        ])
+        .unwrap();
+        assert!(default_build.action().is_err());
+    }
+
+    #[test]
+    fn generate_manifest_is_cms_only() {
+        let cli = Cli::try_parse_from([
+            "cmsdl",
+            "tms",
+            "--generate-manifest",
+            "/c",
+            "-o",
+            "m.dat",
+            "--build",
+            "1210",
+        ])
+        .unwrap();
+        assert!(cli.action().is_err());
+    }
+
+    #[test]
+    fn generate_manifest_requires_client_dir_and_output() {
+        let no_dir =
+            Cli::try_parse_from(["cmsdl", "cms", "--generate-manifest", "--build", "1210"])
+                .unwrap();
+        assert!(no_dir.action().is_err());
+
+        let no_output =
+            Cli::try_parse_from(["cmsdl", "cms", "--generate-manifest", "/c", "--build", "1210"])
+                .unwrap();
+        assert!(no_output.action().is_err());
+    }
+
+    #[test]
+    fn parses_backup_download_for_tms() {
+        let cli = Cli::try_parse_from([
+            "cmsdl", "tms", "--download", "/c", "--use-backup", "--build", "286",
+        ])
+        .unwrap();
+        match cli.action().unwrap() {
+            Action::Download { path, backup_build } => {
+                assert_eq!(path, PathBuf::from("/c"));
+                assert_eq!(backup_build, Some(286));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backup_download_requires_a_numeric_build() {
+        let no_build =
+            Cli::try_parse_from(["cmsdl", "cms", "--download", "/c", "--use-backup"]).unwrap();
+        assert!(no_build.action().is_err());
+
+        let default_build = Cli::try_parse_from([
+            "cmsdl", "cms", "--download", "/c", "--use-backup", "--build", "default",
+        ])
+        .unwrap();
+        assert!(default_build.action().is_err());
+    }
+
+    #[test]
+    fn backup_requires_download_action() {
+        let cli = Cli::try_parse_from([
+            "cmsdl", "cms", "--check", "--use-backup", "--build", "1256",
+        ])
+        .unwrap();
+        assert!(cli.action().is_err());
+    }
+
+    #[test]
+    fn backup_rejects_manual_region() {
+        let cli = Cli::try_parse_from([
+            "cmsdl",
+            "manual",
+            "--download",
+            "https://mxdver0.jijiagames.com/a",
+            "/c",
+            "--use-backup",
+            "--build",
+            "1256",
+        ])
+        .unwrap();
+        assert!(cli.action().is_err());
     }
 }
