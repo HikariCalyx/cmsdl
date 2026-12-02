@@ -290,6 +290,14 @@ pub struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
 
+    /// Print one progress line per file while patching or repairing.
+    ///
+    /// Used by the Windows installer: it runs the patcher through
+    /// `nsExec::ExecToLog`, so these lines appear in the installer's details
+    /// pane instead of an invisible console progress bar.
+    #[arg(long, global = true)]
+    pub nsis: bool,
+
     /// Keep only files whose path contains one of the given substrings.
     ///
     /// Pass a colon-separated list of conditions, e.g.
@@ -835,6 +843,20 @@ mod tests {
         // The helper is only exposed through the `manual` region.
         let tms = Cli::try_parse_from(["cmsdl", "tms", "--check-wz-version", "C:/game"]).unwrap();
         assert!(tms.action().is_err());
+    }
+
+    /// The installer appends `--nsis` after its regular arguments.
+    #[test]
+    fn accepts_nsis_switch_after_the_action_arguments() {
+        let cli = Cli::try_parse_from([
+            "cmsdl", "tms", "--patch-file", "p.patch", "C:/game", "--nsis",
+        ])
+        .unwrap();
+        assert!(cli.nsis);
+        assert!(matches!(
+            cli.action().unwrap(),
+            Action::PatchFile { .. }
+        ));
     }
 
     #[test]

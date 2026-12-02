@@ -6,7 +6,22 @@
 //! patcher registers a reporter, these calls feed the on-screen labels,
 //! progress bar, and the `cmsdl_patcher.log` file instead.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// When set (the installer's `--nsis` switch), the patch phases print one log
+/// line per file so `nsExec::ExecToLog` shows the whole procedure in the NSIS
+/// details pane.
+static NSIS_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable per-file progress lines for the NSIS log.
+pub fn set_nsis_log(on: bool) {
+    NSIS_LOG.store(on, Ordering::Relaxed);
+}
+
+fn nsis_log() -> bool {
+    NSIS_LOG.load(Ordering::Relaxed)
+}
 
 /// Sink for structured patch progress. All methods take `&self`; the
 /// implementation is responsible for its own interior mutability and
@@ -222,9 +237,13 @@ pub fn verify_progress(done: usize, total: usize, rel_path: &str) {
     // `[gui-debug]` lines.  Logged at boundaries to avoid flooding.
     #[cfg(debug_assertions)]
     {
-        if done == 1 || done == total || done % 100 == 0 {
+        if !nsis_log() && (done == 1 || done == total || done % 100 == 0) {
             line(&format!("[progress] verify_progress({}/{}, {})", done, total, rel_path));
         }
+    }
+    // The installer log wants every file.
+    if nsis_log() {
+        line(&format!("[progress] verify_progress({}/{}, {})", done, total, rel_path));
     }
     with(|r| r.verify_progress(done, total, rel_path));
 }
@@ -244,8 +263,9 @@ pub fn apply_bytes(done: u64, total: u64) {
     with(|r| r.apply_bytes(done, total));
 }
 pub fn apply_progress(done: usize, total: usize, rel_path: &str) {
-    // Log only at boundaries to avoid flooding.
-    if done == 1 || done == total || done % 100 == 0 {
+    // Log only at boundaries to avoid flooding - unless the installer's
+    // `--nsis` switch asked for every file.
+    if nsis_log() || done == 1 || done == total || done % 100 == 0 {
         line(&format!("[progress] apply_progress({}/{}, {})", done, total, rel_path));
     }
     with(|r| r.apply_progress(done, total, rel_path));

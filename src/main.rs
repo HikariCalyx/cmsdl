@@ -220,6 +220,10 @@ fn main() -> Result<()> {
     let proxy = proxy.as_deref();
     let verbose = cli.verbose > 0;
 
+    // `--nsis`: print one progress line per file so the installer's
+    // `nsExec::ExecToLog` pane shows the whole patching procedure.
+    progress::set_nsis_log(cli.nsis);
+
     match cli.action()? {
         Action::Check => downloader::check(cli.region, file_filter.as_ref(), verbose, cli.json, cli.allow_insecure, proxy, cli.build, cli.build_since, cli.use_backup)?,
         Action::Download(path) => downloader::download(

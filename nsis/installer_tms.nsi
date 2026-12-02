@@ -434,13 +434,13 @@ Function ModeSelectPage
   Pop $Dialog
   StrCmp $Dialog "error" modeDone
 
-  ${NSD_CreateRadioButton} 10u 2u 185u 12u "$(STR_MODE_INSTALL)"
+  ${NSD_CreateRadioButton} 10u 4u 185u 12u "$(STR_MODE_INSTALL)"
   Pop $RadioInstall
   ${NSD_OnClick} $RadioInstall OnModeRadioChange
 
   ; Download variant selector (only meaningful for Install mode): the default
   ; TMS build or the next (QA) build. Disabled for all other operation modes.
-  ${NSD_CreateDropList} 200u 2u 85u 40u ""
+  ${NSD_CreateDropList} 200u 4u 85u 40u ""
   Pop $ComboDownloadVariant
   ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_DEFAULT)"
   ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_NEXT)"
@@ -451,25 +451,35 @@ Function ModeSelectPage
     SendMessage $ComboDownloadVariant ${CB_SETCURSEL} 0 0
   ${EndIf}
 
-  ${NSD_CreateRadioButton} 10u 16u 95% 12u "$(STR_MODE_UPDATE)"
+  ${NSD_CreateRadioButton} 10u 20u 180u 12u "$(STR_MODE_UPDATE)"
   Pop $RadioUpdate
   ${NSD_OnClick} $RadioUpdate OnModeRadioChange
-  ${NSD_CreateRadioButton} 10u 30u 95% 12u "$(STR_MODE_UPDATE_CMSDL)"
+
+  ; Manual patch file checkbox. Only meaningful for Update mode (it applies a
+  ; user-supplied .patch file to an existing installation instead of
+  ; downloading the update), so it sits next to that radio button and is
+  ; disabled for every other mode.
+  ${NSD_CreateCheckbox} 195u 20u 100u 12u "$(STR_MANUAL_PATCH_LABEL)"
+  Pop $CheckManualPatch
+  StrCmp $ManualPatchFlag "1" 0 +2
+    ${NSD_Check} $CheckManualPatch
+
+  ${NSD_CreateRadioButton} 10u 36u 95% 12u "$(STR_MODE_UPDATE_CMSDL)"
   Pop $RadioUpdateCMSDL
   ${NSD_OnClick} $RadioUpdateCMSDL OnModeRadioChange
-  ${NSD_CreateRadioButton} 10u 44u 95% 12u "$(STR_MODE_MSVC)"
+  ${NSD_CreateRadioButton} 10u 52u 95% 12u "$(STR_MODE_MSVC)"
   Pop $RadioMSVC
   ${NSD_OnClick} $RadioMSVC OnModeRadioChange
   ; Network reset for "unable to login to server" errors. Calls
   ; reset_network.ps1, which needs Administrator rights (UAC prompt).
-  ${NSD_CreateRadioButton} 10u 58u 95% 12u "$(STR_MODE_FIX_LOGIN)"
+  ${NSD_CreateRadioButton} 10u 68u 95% 12u "$(STR_MODE_FIX_LOGIN)"
   Pop $RadioFixLogin
   ${NSD_OnClick} $RadioFixLogin OnModeRadioChange
 
   ; Console-mode opt-in checkbox (always available). When checked, the created
   ; shortcut and the post-install launch pass --no-gui so the patcher runs in
   ; the console instead of the graphical window.
-  ${NSD_CreateCheckbox} 10u 74u 95% 12u "$(STR_USE_CONSOLE_TYPE)"
+  ${NSD_CreateCheckbox} 10u 84u 95% 12u "$(STR_USE_CONSOLE_TYPE)"
   Pop $CheckConsole
   ; Restore previous state if the user went back.
   StrCmp $NoGuiFlag " --no-gui" 0 +2
@@ -477,32 +487,24 @@ Function ModeSelectPage
 
   ; Gaming VPN Mode checkbox. When checked, cmsdl is extracted to $TEMP
   ; as MapleStory.exe so gaming VPN software can detect and route it.
-  ${NSD_CreateCheckbox} 10u 87u 95% 12u "$(STR_GAMING_VPN_MODE)"
+  ${NSD_CreateCheckbox} 10u 98u 95% 12u "$(STR_GAMING_VPN_MODE)"
   Pop $CheckGamingVPN
   StrCmp $GamingVPNFlag "1" 0 +2
     ${NSD_Check} $CheckGamingVPN
 
   ; System Proxy Mode checkbox. When checked, --proxy is added to the
   ; command line so cmsdl uses the configured system proxy.
-  ${NSD_CreateCheckbox} 10u 100u 95% 12u "$(STR_SYSTEM_PROXY_MODE)"
+  ${NSD_CreateCheckbox} 10u 112u 95% 12u "$(STR_SYSTEM_PROXY_MODE)"
   Pop $CheckSystemProxy
   StrCmp $ProxyFlag " --proxy" 0 +2
     ${NSD_Check} $CheckSystemProxy
 
   ; Portable Mode checkbox. When checked, no uninstaller or registry entries
   ; are created - the game directory can be moved or deleted freely.
-  ${NSD_CreateCheckbox} 10u 113u 95% 12u "$(STR_PORTABLE_MODE)"
+  ${NSD_CreateCheckbox} 10u 126u 95% 12u "$(STR_PORTABLE_MODE)"
   Pop $CheckPortable
   StrCmp $PortableFlag "1" 0 +2
     ${NSD_Check} $CheckPortable
-
-  ; Manual patch file checkbox. When checked (install/update modes only), the
-  ; installer reads the installed WZ version, asks for a matching .patch file
-  ; and applies it instead of downloading the update.
-  ${NSD_CreateCheckbox} 10u 126u 95% 12u "$(STR_MANUAL_PATCH_LABEL)"
-  Pop $CheckManualPatch
-  StrCmp $ManualPatchFlag "1" 0 +2
-    ${NSD_Check} $CheckManualPatch
 
   ; Restore previous selection
   StrCmp $InstallMode "2" selUpdate
@@ -600,8 +602,8 @@ Function ModeSelectPageLeave
 FunctionEnd
 
 ; Enable/disable the controls that only apply to some operation modes. The
-; download variant only applies to Install mode; the manual patch file applies
-; to both Install and Update modes.
+; download variant applies to Install mode; the manual patch file applies to
+; Update mode only.
 Function UpdateModeDependentUI
   ${NSD_GetState} $RadioInstall $0
   ${If} $0 == 1
@@ -609,17 +611,8 @@ Function UpdateModeDependentUI
   ${Else}
     System::Call "user32::EnableWindow(p $ComboDownloadVariant, i 0)"
   ${EndIf}
+  ${NSD_GetState} $RadioUpdate $0
   ${If} $0 == 1
-    StrCpy $1 "1"
-  ${Else}
-    ${NSD_GetState} $RadioUpdate $0
-    ${If} $0 == 1
-      StrCpy $1 "1"
-    ${Else}
-      StrCpy $1 "0"
-    ${EndIf}
-  ${EndIf}
-  ${If} $1 == 1
     System::Call "user32::EnableWindow(p $CheckManualPatch, i 1)"
   ${Else}
     System::Call "user32::EnableWindow(p $CheckManualPatch, i 0)"
@@ -967,10 +960,10 @@ Function ManualPatchFlow
   mpfApply:
   DetailPrint "$(STR_MANUAL_APPLYING)"
   StrCmp $GamingVPNFlag "1" 0 mpfApplyDirect
-    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files$ProxyFlag'
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files --nsis$ProxyFlag'
     Goto mpfApplyDone
   mpfApplyDirect:
-    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files$ProxyFlag'
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files --nsis$ProxyFlag'
   mpfApplyDone:
   Pop $0
   StrCmp $0 "0" mpfApplied
@@ -989,10 +982,10 @@ Function ManualPatchFlow
   StrCmp $2 "" mpfRepairNotPossible
   DetailPrint "$(STR_DOWNLOADING)"
   StrCmp $GamingVPNFlag "1" 0 mpfRepairDirect
-    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --download "$INSTDIR" --allow-insecure --no-gui$ProxyFlag'
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --download "$INSTDIR" --allow-insecure --no-gui --nsis$ProxyFlag'
     Goto mpfRepairDone
   mpfRepairDirect:
-    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --download "$INSTDIR" --no-gui$ProxyFlag'
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --download "$INSTDIR" --no-gui --nsis$ProxyFlag'
   mpfRepairDone:
   Pop $0
   StrCmp $0 "0" mpfOk
@@ -1018,10 +1011,10 @@ Function ManualPatchFlow
   StrCmp $2 "" mpfMinorSkip
   DetailPrint "$(STR_PATCHING)"
   StrCmp $GamingVPNFlag "1" 0 mpfMinorDirect
-    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui$ProxyFlag'
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui --nsis$ProxyFlag'
     Goto mpfMinorDone
   mpfMinorDirect:
-    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui$ProxyFlag'
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui --nsis$ProxyFlag'
   mpfMinorDone:
   Pop $0
   StrCmp $0 "0" mpfOk
@@ -1103,16 +1096,6 @@ Section "Install"
     StrCmp $0 "1" 0 +3
       MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(STR_METERED_WARNING)" IDYES +2
       Abort
-
-    ; Manual patch file mode: apply the user-supplied patch instead of
-    ; downloading the full client.
-    StrCmp $ManualPatchFlag "1" 0 manualInstallSkip
-      Call ManualPatchFlow
-      StrCmp $ManualResult "ok" manualInstallOk
-        Abort
-      manualInstallOk:
-      Goto makeShortcuts
-    manualInstallSkip:
 
     ; Execute download command. ExecWait gives cmsdl.exe a real console
     ; window where its indicatif progress bars can render.
