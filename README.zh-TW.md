@@ -131,6 +131,15 @@
 
 `cms`/`cms_cw` 儲存的是 `client_all_files_list.dat`，可用 `--build` 指定版本（省略時使用最新版本）；`tms`/`tms_qa` 儲存的是 `productInfo.json`。當路徑是已存在的目錄（或以路徑分隔符結尾）時，檔案會以其原始檔名儲存到該目錄中。目標位置既有的同名檔案會被直接覆寫。
 
+對於 `cms`/`cms_cw`，使用 `--build-since <NUMBER>` 會從該版本一路儲存到最新版本，每個版本各佔一個子目錄：
+```bash
+./cmsdl cms --save-manifest /path/to/manifests --build-since 900
+# /path/to/manifests/900/client_all_files_list.dat
+# /path/to/manifests/920/client_all_files_list.dat
+# ...
+```
+伺服器上不存在的版本會被略過。此模式下不能同時使用 `--build`。
+
 ### 重新產生清單檔案
 從已安裝的客戶端重新產生 `client_all_files_list.dat`，例如清單檔案被刪除後需要還原時：
 ```bash
@@ -141,15 +150,22 @@
 客戶端目錄為位置參數，`-o/--output` 為必填。`--build <NUMBER>` 同樣為必填，因為版本號只存在於清單檔頭中，請填入該客戶端下載時對應的版本。版本字串會從客戶端的 `LocalVersion3.xml` 讀取。對應大區資料目錄（CMS 為 `mxd`，CMS CW 為 `mxdclassic`）下的每個檔案都會寫入其大小與 MD5；補丁程式的 `DataBk` 備份目錄與 `.incomplete` 標記檔案會被略過。當 `-o` 是已存在的目錄（或以路徑分隔符結尾）時，`client_all_files_list.dat` 會寫入該目錄中。目標位置既有的同名檔案會被直接覆寫。
 
 ### 從備份清單檔案下載
-如果官方清單介面無法使用（或某個版本已從官方清單中下架），可以搭配 `--use-backup` 使用鏡像的清單檔案下載：
+如果官方清單介面無法使用（或某個版本已從官方清單中下架），可以搭配 `--use-backup` 使用鏡像的清單檔案：
 ```bash
+./cmsdl cms --download /path/to/cms/client --use-backup
 ./cmsdl cms --download /path/to/cms/client --use-backup --build 1256
-./cmsdl cms_cw --download /path/to/cms_cw/client --use-backup --build 1266
-./cmsdl tms --download /path/to/tms/client --use-backup --build 286
-./cmsdl tms_qa --download /path/to/tms/client --use-backup --build 287
+./cmsdl tms --download /path/to/tms/client --use-backup --build 284
 ```
 
-清單檔案會從 `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/` 讀取（`cms`/`cms_cw` 為 `client_all_files_list.dat`，`tms`/`tms_qa` 為 `productInfo.json`）。所有大區在使用 `--use-backup` 時都必須提供 `--build <NUMBER>`，且必須是數字（不接受 `default`）。只有清單檔案來自鏡像，客戶端檔案仍依清單中記錄的位址下載。`--use-backup` 只能與 `--download` 一起使用。
+清單檔案同時鏡像在 GitHub 與 Gitee 的 `HikariCalyx/cmsdl_manifest` 儲存庫中。內容優先從 GitHub raw 位址讀取（`https://raw.githubusercontent.com/HikariCalyx/cmsdl_manifest/main/manifests/<region>/<build>/`，`cms`/`cms_cw` 為 `client_all_files_list.dat`，`tms`/`tms_qa` 為 `productInfo.json`），失敗時回退到 Gitee（`https://gitee.com/HikariCalyx/cmsdl_manifest/raw/main/manifests/...`）。可用版本為兩個儲存庫 API 查詢結果的聯集。省略 `--build`（或使用 `default`）時會使用鏡像中的最新版本。設定 `GITHUB_TOKEN`/`GH_TOKEN` 和/或 `GITEE_TOKEN` 可以提高 API 速率限制。只有清單檔案來自鏡像，客戶端檔案仍依清單中記錄的位址下載。
+
+`--check --use-backup` 可以在不下載的情況下查詢鏡像：
+```bash
+./cmsdl cms --check --use-backup                      # 鏡像中的最新版本
+./cmsdl cms --check --use-backup --build 1210         # 指定的鏡像版本
+./cmsdl cms --check --use-backup --build-since 1200   # 列出從 1200 開始的鏡像版本
+./cmsdl tms --check --use-backup --json
+```
 
 ### 升級路徑檢查
 在更新之前，可以先檢查更新到指定版本所需的增量更新檔是否比直接下載該版本的完整客戶端更小：

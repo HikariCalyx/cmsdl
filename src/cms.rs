@@ -70,6 +70,9 @@ const CLIENT_FILE_LIST_PATH_PREFIX: &str = "/v3client/build/5/8848/apppc/";
 /// Portion of the client-file-list path that follows the build number.
 const CLIENT_FILE_LIST_PATH_SUFFIX: &str = "/client_all_files_list.dat";
 
+/// File name of a published client file list (without its directory).
+pub(crate) const CLIENT_FILE_LIST_FILE_NAME: &str = "client_all_files_list.dat";
+
 /// Build number to start the exhaustive search from when neither a persisted
 /// value nor the launcher's initial number is available.
 const DEFAULT_CLIENT_NUMBER: u32 = 881;
@@ -855,6 +858,68 @@ pub fn list_builds_since(
     Ok(list)
 }
 
+/// Download and save the client file list for every available build in
+/// `since..=latest`, writing each to
+/// `<dest_dir>/<build>/client_all_files_list.dat`.
+///
+/// Builds that do not exist on the server are skipped. Returns the saved build
+/// numbers in ascending order.
+pub fn save_manifests_since(
+    since: u32,
+    dest_dir: &Path,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<Vec<u32>> {
+    let agent = crate::net::agent(allow_insecure, proxy);
+    let challenge = get_challenge_key(&agent).context("failed to obtain challenge code")?;
+
+    let latest = discover_latest_client_number_with(&agent, &challenge)?;
+    if since > latest {
+        return Ok(Vec::new());
+    }
+
+    println!("fetching manifests for builds {since} to {latest}...");
+
+    let count = latest - since + 1;
+    let results: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::with_capacity(count as usize));
+    let cursor = AtomicU32::new(since);
+
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL_PROBES {
+            scope.spawn(|| loop {
+                let number = cursor.fetch_add(1, Ordering::Relaxed);
+                if number > latest {
+                    break;
+                }
+                if let Ok(Some((contents, _))) = fetch_client_file_list_for(&agent, &challenge, number)
+                {
+                    results.lock().unwrap().push((number, contents));
+                }
+            });
+        }
+    });
+
+    let mut manifests = results.into_inner().unwrap();
+    manifests.sort_by_key(|(number, _)| *number);
+    write_manifests(dest_dir, &manifests)?;
+
+    Ok(manifests.into_iter().map(|(number, _)| number).collect())
+}
+
+/// Write each manifest to `<dest_dir>/<build>/client_all_files_list.dat`,
+/// overwriting any existing file.
+fn write_manifests(dest_dir: &Path, manifests: &[(u32, String)]) -> Result<()> {
+    for (number, contents) in manifests {
+        let dir = dest_dir.join(number.to_string());
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create directory {}", dir.display()))?;
+        let path = dir.join(CLIENT_FILE_LIST_FILE_NAME);
+        std::fs::write(&path, contents.as_bytes())
+            .with_context(|| format!("failed to write manifest to {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Resolve a build number and fetch the corresponding file-list contents.
 ///
 /// `Some(BuildSelection::Specific(n))` fetches the manifest for `n` directly and
@@ -896,7 +961,7 @@ fn fetch_build_and_contents(
 
 /// Parse a client file list, returning both the summary and a
 /// `(forward-slash path, size)` pair for every file entry.
-fn parse_client_file_list_with_paths(contents: &str) -> Result<(ClientFileList, Vec<(String, u64)>)> {
+pub(crate) fn parse_client_file_list_with_paths(contents: &str) -> Result<(ClientFileList, Vec<(String, u64)>)> {
     let mut lines = contents.lines().filter(|l| !l.trim().is_empty());
 
     let header = lines.next().context("client file list is empty")?;
@@ -3060,6 +3125,34 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("LocalVersion3.xml"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_one_manifest_per_build_directory() {
+        let root = manifest_test_root("range");
+        let manifests = vec![
+            (900u32, "first".to_string()),
+            (920u32, "second".to_string()),
+        ];
+
+        write_manifests(&root, &manifests).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("900").join(CLIENT_FILE_LIST_FILE_NAME)).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("920").join(CLIENT_FILE_LIST_FILE_NAME)).unwrap(),
+            "second"
+        );
+
+        // An existing manifest is overwritten.
+        write_manifests(&root, &[(900, "replaced".to_string())]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("900").join(CLIENT_FILE_LIST_FILE_NAME)).unwrap(),
+            "replaced"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

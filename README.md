@@ -141,6 +141,15 @@ Save the region's manifest file, for example for inspection or offline use:
 
 For `cms`/`cms_cw` the saved file is `client_all_files_list.dat`; `--build` selects the build (the latest build is used when it is omitted). For `tms`/`tms_qa` the saved file is `productInfo.json`. When the path is an existing directory (or ends with a path separator) the file is written inside it under its own name. Any existing destination file is overwritten.
 
+For `cms`/`cms_cw`, `--build-since <NUMBER>` saves one manifest per available build from that build to the latest, each under its own directory:
+```bash
+./cmsdl cms --save-manifest /path/to/manifests --build-since 900
+# /path/to/manifests/900/client_all_files_list.dat
+# /path/to/manifests/920/client_all_files_list.dat
+# ...
+```
+Builds that do not exist on the server are skipped. `--build` cannot be combined with `--build-since` in this mode.
+
 ### Generate a manifest
 Rebuild `client_all_files_list.dat` from an installed client, for example when the original manifest was deleted:
 ```bash
@@ -151,15 +160,22 @@ Rebuild `client_all_files_list.dat` from an installed client, for example when t
 The client directory is the positional argument and `-o/--output` is required. `--build <NUMBER>` is required because the build number only exists in the manifest header, so pass the build the client was downloaded from. The version is read from the client's `LocalVersion3.xml`. Every file under the region's data directory (`mxd` for CMS, `mxdclassic` for CMS CW) is listed with its size and MD5; the patcher's `DataBk` backup and `.incomplete` sidecars are skipped. When `-o` is an existing directory (or ends with a path separator), `client_all_files_list.dat` is written inside it. Any existing destination file is overwritten.
 
 ### Download from the backup manifest
-If the official manifest endpoint is unavailable (or a build is no longer listed), download using the mirrored manifest with `--use-backup`:
+If the official manifest endpoint is unavailable (or a build is no longer listed), use the mirrored manifests with `--use-backup`:
 ```bash
+./cmsdl cms --download /path/to/cms/client --use-backup
 ./cmsdl cms --download /path/to/cms/client --use-backup --build 1256
-./cmsdl cms_cw --download /path/to/cms_cw/client --use-backup --build 1266
-./cmsdl tms --download /path/to/tms/client --use-backup --build 286
-./cmsdl tms_qa --download /path/to/tms/client --use-backup --build 287
+./cmsdl tms --download /path/to/tms/client --use-backup --build 284
 ```
 
-The manifest is read from `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/` (`client_all_files_list.dat` for `cms`/`cms_cw`, `productInfo.json` for `tms`/`tms_qa`). `--build <NUMBER>` is mandatory with `--use-backup` for every region, and must be numeric (`default` is not accepted). Only the manifest comes from the mirror; client files are downloaded from the URLs recorded in it. `--use-backup` is only valid with `--download`.
+The manifest is mirrored in `HikariCalyx/cmsdl_manifest` on GitHub and Gitee. Contents are read from the GitHub raw files (`https://raw.githubusercontent.com/HikariCalyx/cmsdl_manifest/main/manifests/<region>/<build>/`, `client_all_files_list.dat` for `cms`/`cms_cw` and `productInfo.json` for `tms`/`tms_qa`), falling back to Gitee (`https://gitee.com/HikariCalyx/cmsdl_manifest/raw/main/manifests/...`). The available builds are the union of both repositories' API listings. When `--build` is omitted (or `default`), the newest mirrored build is used. Set `GITHUB_TOKEN`/`GH_TOKEN` and/or `GITEE_TOKEN` to raise the API rate limits. Only the manifest comes from the mirrors; client files are downloaded from the URLs recorded in it.
+
+`--check --use-backup` queries the mirror without downloading:
+```bash
+./cmsdl cms --check --use-backup                      # newest mirrored build
+./cmsdl cms --check --use-backup --build 1210         # a specific mirrored build
+./cmsdl cms --check --use-backup --build-since 1200   # list mirrored builds from 1200
+./cmsdl tms --check --use-backup --json
+```
 
 ### Upgrade path check
 Before patching, check whether the incremental patches needed to reach a version are actually smaller than downloading the full client for that version:

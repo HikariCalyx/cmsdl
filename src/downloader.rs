@@ -11,9 +11,6 @@ use crate::tms;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Manifest file name served for the CMS/CMS CW regions.
-const CMS_MANIFEST_FILE_NAME: &str = "client_all_files_list.dat";
-
 /// Manifest file name served for the TMS/TMS QA regions.
 const TMS_MANIFEST_FILE_NAME: &str = "productInfo.json";
 
@@ -27,9 +24,26 @@ const TMS_MANIFEST_FILE_NAME: &str = "productInfo.json";
 /// When `json` is set, output is emitted as a single JSON object and all
 /// informational messages are suppressed.  On failure `{}` is printed and the
 /// function returns `Ok(())`.
-pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: bool, allow_insecure: bool, proxy: Option<&str>, build: Option<cms::BuildSelection>, build_since: Option<u32>) -> Result<()> {
-    if build.is_some() && region != Region::Cms && region != Region::CmsCw {
-        bail!("--build is only supported for region 'cms' (or 'cms_cw')");
+pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: bool, allow_insecure: bool, proxy: Option<&str>, build: Option<cms::BuildSelection>, build_since: Option<u32>, use_backup: bool) -> Result<()> {
+    if build.is_some()
+        && region != Region::Cms
+        && region != Region::CmsCw
+        && !use_backup
+    {
+        bail!("--build is only supported for region 'cms' (or 'cms_cw'), or with --use-backup");
+    }
+
+    if use_backup {
+        return check_backup(
+            region,
+            filter,
+            verbose,
+            json,
+            allow_insecure,
+            proxy,
+            build,
+            build_since,
+        );
     }
 
     if !json {
@@ -254,6 +268,206 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
     Ok(())
 }
 
+/// Check the backup manifest mirror (`--check --use-backup`).
+///
+/// Without `--build-since`, reports the newest mirrored build (or the one
+/// selected with `--build`). With `--build-since` (cms/cms_cw only), lists the
+/// mirrored builds from that number upward, fetching each manifest's version
+/// and size.
+#[allow(clippy::too_many_arguments)]
+fn check_backup(
+    region: Region,
+    filter: Option<&FileFilter>,
+    verbose: bool,
+    json: bool,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<cms::BuildSelection>,
+    build_since: Option<u32>,
+) -> Result<()> {
+    if let Some(since) = build_since {
+        if !matches!(region, Region::Cms | Region::CmsCw) {
+            bail!("--build-since is only supported for region 'cms' (or 'cms_cw')");
+        }
+        if !json {
+            println!("scanning backup builds {since}+...");
+        }
+        let builds: Vec<u32> = crate::backup::available_builds(region, allow_insecure, proxy)?
+            .into_iter()
+            .filter(|number| *number >= since)
+            .collect();
+        if builds.is_empty() {
+            if json {
+                println!("[]");
+            } else {
+                println!("no builds found from {since} onward.");
+            }
+            return Ok(());
+        }
+
+        let mut rows: Vec<(u32, String, u64)> = Vec::with_capacity(builds.len());
+        for number in builds {
+            let contents =
+                crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)?;
+            let (info, _) = cms::parse_client_file_list_with_paths(&contents)?;
+            rows.push((number, info.version, info.total_size));
+        }
+
+        if json {
+            let list: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(number, version, size)| {
+                    serde_json::json!({
+                        "build": number,
+                        "version": version,
+                        "version_view": serde_json::Value::Null,
+                        "total_size": size,
+                        "last_modified": serde_json::Value::Null,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
+        } else {
+            println!();
+            println!("{:<8}  {:<12}  {:<12}", "BUILD", "VERSION", "SIZE");
+            println!("{:<8}  {:<12}  {:<12}", "-----", "-------", "----");
+            for (number, version, size) in &rows {
+                println!(
+                    "{:<8}  {:<12}  {:<12}",
+                    number,
+                    version,
+                    human_readable_size(*size)
+                );
+            }
+            println!();
+            println!(
+                "{} backup build(s) from {since} to {}.",
+                rows.len(),
+                rows.last().map(|row| row.0).unwrap_or(since)
+            );
+        }
+        return Ok(());
+    }
+
+    let number = resolve_backup_build(region, build, allow_insecure, proxy)?;
+
+    match region {
+        Region::Cms | Region::CmsCw => {
+            let contents =
+                crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)?;
+            let (mut info, entries) = cms::parse_client_file_list_with_paths(&contents)?;
+            info.build_number = number;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "region": region.code(),
+                        "build": info.build_number,
+                        "version": info.version,
+                        "version_view": serde_json::Value::Null,
+                        "files": info.file_count,
+                        "total_size": info.total_size,
+                    })
+                );
+            } else if verbose || filter.is_some() {
+                let (show_count, show_size) =
+                    filtered_totals(&entries, filter, info.file_count, info.total_size);
+                println!("  build:      {} (backup)", info.build_number);
+                println!("  version:    {}", info.version);
+                println!("  files:      {show_count}");
+                println!(
+                    "  total size: {:.2} GB ({} bytes)",
+                    show_size as f64 / 1_073_741_824.0,
+                    with_thousands_separator(show_size)
+                );
+                if verbose {
+                    println!();
+                    print_matching_files(&entries, filter);
+                }
+            } else {
+                println!("  build:      {} (backup)", info.build_number);
+                println!("  version:    {}", info.version);
+                println!("  files:      {}", info.file_count);
+                println!(
+                    "  total size: {:.2} GB ({} bytes)",
+                    info.total_size as f64 / 1_073_741_824.0,
+                    with_thousands_separator(info.total_size)
+                );
+            }
+        }
+        region @ (Region::Tms | Region::TmsQa) => {
+            let info = crate::backup::fetch_product_info(region, number, allow_insecure, proxy)?;
+            let entries: Vec<(String, u64)> = info
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.size_in_bytes))
+                .collect();
+            let total_size: u64 = entries.iter().map(|(_, size)| *size).sum();
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "region": region.code(),
+                        "build": number,
+                        "version": info.version,
+                        "files": info.files.len(),
+                        "total_size": total_size,
+                    })
+                );
+            } else if verbose || filter.is_some() {
+                let (show_count, show_size) =
+                    filtered_totals(&entries, filter, info.files.len(), total_size);
+                println!("  build:      {number} (backup)");
+                println!("  product:    {}", info.product_name);
+                println!("  version:    {}", info.version);
+                println!("  files:      {show_count}");
+                println!(
+                    "  total size: {:.2} GB ({} bytes)",
+                    show_size as f64 / 1_073_741_824.0,
+                    with_thousands_separator(show_size)
+                );
+                if verbose {
+                    println!();
+                    print_matching_files(&entries, filter);
+                }
+            } else {
+                println!("  build:      {number} (backup)");
+                println!("  product:    {}", info.product_name);
+                println!("  version:    {}", info.version);
+                println!("  files:      {}", info.files.len());
+                println!(
+                    "  total size: {:.2} GB ({} bytes)",
+                    total_size as f64 / 1_073_741_824.0,
+                    with_thousands_separator(total_size)
+                );
+            }
+        }
+        Region::Manual => {
+            bail!("--check is not supported for 'manual'; use --download with a URL instead")
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve which mirrored build a backup operation refers to: the one given by
+/// `--build`, or the newest mirrored build when it is omitted or `default`.
+fn resolve_backup_build(
+    region: Region,
+    build: Option<cms::BuildSelection>,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<u32> {
+    match build {
+        Some(cms::BuildSelection::Specific(number)) => Ok(number),
+        _ => crate::backup::latest_build(region, allow_insecure, proxy)?.ok_or_else(|| {
+            anyhow::anyhow!("no builds are mirrored for region '{region}'")
+        }),
+    }
+}
+
 /// Return `(count, total_size)` for the subset of `entries` that match
 /// `filter`, or the precomputed `(all_count, all_size)` when no filter is set.
 fn filtered_totals(
@@ -310,7 +524,7 @@ pub fn download(
     allow_insecure: bool,
     proxy: Option<&str>,
     build: Option<cms::BuildSelection>,
-    backup_build: Option<u32>,
+    use_backup: bool,
     purge_wz_files: bool,
     no_gui: bool,
     close_after_finishing: bool,
@@ -318,7 +532,7 @@ pub fn download(
 ) -> Result<()> {
     if build.is_some()
         && !matches!(region, Region::Cms | Region::CmsCw)
-        && backup_build.is_none()
+        && !use_backup
     {
         bail!("--build is only supported for region 'cms' (or 'cms_cw'), or with --use-backup");
     }
@@ -341,7 +555,7 @@ pub fn download(
             allow_insecure,
             proxy,
             build,
-            backup_build,
+            use_backup,
             purge_wz_files,
             close_after_finishing,
             maint_id,
@@ -361,7 +575,7 @@ pub fn download(
         allow_insecure,
         proxy,
         build,
-        backup_build,
+        use_backup,
         purge_wz_files,
     )
 }
@@ -379,7 +593,7 @@ pub(crate) fn run_download_core(
     allow_insecure: bool,
     proxy: Option<&str>,
     build: Option<cms::BuildSelection>,
-    backup_build: Option<u32>,
+    use_backup: bool,
     purge_wz_files: bool,
 ) -> Result<()> {
     // Prevent the system from sleeping while downloading.
@@ -394,18 +608,19 @@ pub(crate) fn run_download_core(
         crate::plog!("warning: target drive is a mechanical hard disk (HDD); download may be slower than on an SSD.");
     }
 
-    if let Some(number) = backup_build {
-        let message = format!(
-            "using the backup manifest for build {number} ({}).",
-            crate::backup::BACKUP_BASE_URL
-        );
+    let backup_build = if use_backup {
+        let number = resolve_backup_build(region, build, allow_insecure, proxy)?;
+        let message = format!("using the backup manifest for build {number}.");
         if crate::progress::dl_active() {
             // GUI download: the console is hidden, so record it in the log.
             crate::progress::dl_log(&message);
         } else {
             println!("{message}");
         }
-    }
+        Some(number)
+    } else {
+        None
+    };
 
     // Create a sentinel file that signals an in-progress or incomplete download.
     // It is removed only on success, so a leftover file indicates a failed run.
@@ -541,11 +756,11 @@ pub fn save_manifest(
 
     let (file_name, bytes): (&str, Vec<u8>) = match region {
         Region::Cms => (
-            CMS_MANIFEST_FILE_NAME,
+            cms::CLIENT_FILE_LIST_FILE_NAME,
             cms::get_client_file_list_contents(allow_insecure, proxy, build)?.into_bytes(),
         ),
         Region::CmsCw => (
-            CMS_MANIFEST_FILE_NAME,
+            cms::CLIENT_FILE_LIST_FILE_NAME,
             cms_cw::get_client_file_list_contents(allow_insecure, proxy, build)?.into_bytes(),
         ),
         region @ (Region::Tms | Region::TmsQa) => (
@@ -582,7 +797,7 @@ pub fn generate_manifest(
     output: &Path,
     build: u32,
 ) -> Result<()> {
-    let dest = resolve_manifest_output(output, CMS_MANIFEST_FILE_NAME);
+    let dest = resolve_manifest_output(output, cms::CLIENT_FILE_LIST_FILE_NAME);
 
     println!(
         "cmsdl {VERSION}: generating manifest for region '{region}' from '{}'.",
@@ -595,6 +810,48 @@ pub fn generate_manifest(
         _ => bail!("--generate-manifest is only supported for region 'cms' or 'cms_cw'"),
     }
 
+    Ok(())
+}
+
+/// Save one manifest per available build from `since` upward (CMS/CMS CW).
+///
+/// Each manifest is written to `<path>/<build>/client_all_files_list.dat`;
+/// existing files are overwritten. Builds that do not exist on the server are
+/// skipped.
+pub fn save_manifests_since(
+    region: Region,
+    path: &Path,
+    since: u32,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<()> {
+    if path.exists() && !path.is_dir() {
+        bail!("'{}' is not a directory", path.display());
+    }
+
+    println!(
+        "cmsdl {VERSION}: saving manifests for region '{region}' from build {since}."
+    );
+
+    let saved = match region {
+        Region::Cms => cms::save_manifests_since(since, path, allow_insecure, proxy)?,
+        Region::CmsCw => cms_cw::save_manifests_since(since, path, allow_insecure, proxy)?,
+        _ => bail!(
+            "--build-since with --save-manifest is only supported for region 'cms' (or 'cms_cw')"
+        ),
+    };
+
+    if saved.is_empty() {
+        println!("no builds found from {since} onward; nothing saved.");
+    } else {
+        println!(
+            "saved {} manifest(s) (builds {} to {}) under '{}'.",
+            saved.len(),
+            saved[0],
+            saved[saved.len() - 1],
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -818,7 +1075,7 @@ fn patch_apply_cms(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::Cms, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
+        download(Region::Cms, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
         create_shortcut(Region::Cms, target, lrhook, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             crate::cms_patch::launch_client(target, lrhook)?;
@@ -874,7 +1131,7 @@ fn patch_apply_cms_cw(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
+        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
         create_shortcut(Region::CmsCw, target, false, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             cms_cw::launch_client(target)?;
@@ -930,7 +1187,7 @@ fn patch_apply_tms(
         );
         // Clean up any leftover repair sentinel too.
         let _ = std::fs::remove_file(target.join("Data/.incomplete"));
-        download(region, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
         return Ok(());
     }
 
@@ -946,7 +1203,7 @@ fn patch_apply_tms(
         );
         // Remove the sentinel now so the full download won't trip over it.
         let _ = std::fs::remove_file(&repair_sentinel);
-        download(region, target, false, None, allow_insecure, proxy, None, None, false, no_gui, false, None)?;
+        download(region, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
         return Ok(());
     }
 

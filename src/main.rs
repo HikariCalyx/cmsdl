@@ -216,8 +216,8 @@ fn main() -> Result<()> {
     let verbose = cli.verbose > 0;
 
     match cli.action()? {
-        Action::Check => downloader::check(cli.region, file_filter.as_ref(), verbose, cli.json, cli.allow_insecure, proxy, cli.build, cli.build_since)?,
-        Action::Download { path, backup_build } => downloader::download(
+        Action::Check => downloader::check(cli.region, file_filter.as_ref(), verbose, cli.json, cli.allow_insecure, proxy, cli.build, cli.build_since, cli.use_backup)?,
+        Action::Download(path) => downloader::download(
             cli.region,
             &path,
             cli.download_wz_only,
@@ -225,7 +225,7 @@ fn main() -> Result<()> {
             cli.allow_insecure,
             proxy,
             cli.build,
-            backup_build,
+            cli.use_backup,
             cli.purge_wz_files,
             cli.no_gui,
             cli.close_after_finishing,
@@ -234,9 +234,22 @@ fn main() -> Result<()> {
         Action::GetBitTorrent(output) => {
             downloader::get_bit_torrent(cli.region, output.as_deref(), cli.allow_insecure, proxy)?
         }
-        Action::SaveManifest(path) => {
-            downloader::save_manifest(cli.region, &path, cli.allow_insecure, proxy, cli.build)?
-        }
+        Action::SaveManifest { path, build_since } => match build_since {
+            Some(since) => downloader::save_manifests_since(
+                cli.region,
+                &path,
+                since,
+                cli.allow_insecure,
+                proxy,
+            )?,
+            None => downloader::save_manifest(
+                cli.region,
+                &path,
+                cli.allow_insecure,
+                proxy,
+                cli.build,
+            )?,
+        },
         Action::GenerateManifest {
             client_dir,
             output,

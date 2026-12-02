@@ -320,7 +320,7 @@ pub fn run_gui_download(
     allow_insecure: bool,
     proxy: Option<&str>,
     build: Option<crate::cms::BuildSelection>,
-    backup_build: Option<u32>,
+    use_backup: bool,
     purge_wz_files: bool,
     close_after_finishing: bool,
     maint_id: Option<u64>,
@@ -400,7 +400,7 @@ pub fn run_gui_download(
             allow_insecure,
             proxy,
             build,
-            backup_build,
+            use_backup,
             purge_wz_files,
         );
         match res {

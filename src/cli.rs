@@ -16,6 +16,9 @@ pub struct Cli {
     pub region: Region,
 
     /// Check for available updates from the region.
+    ///
+    /// With `--use-backup`, checks the mirrored manifests instead and reports
+    /// the newest mirrored build (see `--use-backup`).
     #[arg(long)]
     pub check: bool,
 
@@ -44,6 +47,10 @@ pub struct Cli {
     /// `tms` and `tms_qa` this saves `productInfo.json`. When the path is an
     /// existing directory the file is written inside it under its own name.
     /// Any existing destination file is overwritten.
+    ///
+    /// With `--build-since <NUMBER>` (cms/cms_cw only) the path is treated as a
+    /// directory root and one manifest is saved per available build as
+    /// `<PATH>/<build>/client_all_files_list.dat`.
     #[arg(long, value_name = "PATH")]
     pub save_manifest: Option<PathBuf>,
 
@@ -60,15 +67,22 @@ pub struct Cli {
     #[arg(long)]
     pub generate_manifest: bool,
 
-    /// Download the client from the backup manifest mirror instead of the
-    /// region's official manifest endpoint.
+    /// Query/download from the backup manifest mirrors instead of the region's
+    /// official manifest endpoint.
     ///
-    /// The manifest is read from
-    /// `https://hikaricalyx.github.io/cmsdl_manifest/manifests/<region>/<build>/`
-    /// (`client_all_files_list.dat` for `cms`/`cms_cw`, `productInfo.json` for
-    /// `tms`/`tms_qa`). `--build <NUMBER>` is required (and must be numeric)
-    /// because the build number selects the mirrored manifest. Only the
-    /// manifest comes from the mirror; client files are downloaded from the
+    /// Manifests are mirrored in `HikariCalyx/cmsdl_manifest` on GitHub and
+    /// Gitee. Contents are read from the GitHub raw files
+    /// (`raw.githubusercontent.com/HikariCalyx/cmsdl_manifest/main/manifests/<region>/<build>/`),
+    /// falling back to Gitee (`gitee.com/HikariCalyx/cmsdl_manifest/raw/main/...`);
+    /// the available builds are the union of both repositories' API listings.
+    /// Set `GITHUB_TOKEN`/`GH_TOKEN` and/or `GITEE_TOKEN` to raise the API rate
+    /// limits.
+    ///
+    /// With `--download`: when `--build` is omitted or `default`, the newest
+    /// mirrored build is downloaded. With `--check`: reports the newest
+    /// mirrored build (or `--build <NUMBER>`), and `--build-since <NUMBER>`
+    /// (cms/cms_cw) lists the mirrored builds from that number upward. Only the
+    /// manifest comes from the mirrors; client files are downloaded from the
     /// URLs recorded in it.
     #[arg(long)]
     pub use_backup: bool,
@@ -272,21 +286,28 @@ pub struct Cli {
     /// Use a specific build number or the launcher's default build.
     ///
     /// Only valid with `--download`, `--check`, and `--save-manifest` for the
-    /// `cms` (or `cms_cw`) region, and with `--download --use-backup` for any
-    /// region. Pass `default` to download the build advertised by the
-    /// launcher's initial file list, or a numeric build to fetch that manifest
-    /// directly; an error is returned if the build does not exist on the
-    /// server.
+    /// `cms` (or `cms_cw`) region, and with `--use-backup` for any region. Pass
+    /// `default` to download the build advertised by the launcher's initial
+    /// file list, or a numeric build to fetch that manifest directly; an error
+    /// is returned if the build does not exist on the server. With
+    /// `--use-backup`, `default` (or omitting `--build`) means the newest
+    /// mirrored build.
     ///
     /// Required with `--generate-manifest`, and must be numeric (e.g.
     /// `--build 1210`), because the build number is only recorded in the
-    /// manifest header. Also required (and numeric) with `--use-backup`, where
-    /// it selects the mirrored manifest.
+    /// manifest header.
     #[arg(long, value_name = "NUMBER|default")]
     pub build: Option<crate::cms::BuildSelection>,
 
-    /// With `--patch list`, show only patches whose major version is at least
-    /// this number (e.g. `--build-since=225` shows V225.x and later).
+    /// With `--check` (cms/cms_cw), list the builds from this number to the
+    /// latest. With `--check --use-backup`, list the mirrored builds from this
+    /// number upward instead.
+    ///
+    /// With `--save-manifest` (cms/cms_cw), save one manifest per available
+    /// build from this number upward into `<PATH>/<build>/`, e.g.
+    /// `<PATH>/900/client_all_files_list.dat`,
+    /// `<PATH>/920/client_all_files_list.dat`. Cannot be combined with
+    /// `--build` in this mode.
     #[arg(long, value_name = "NUMBER")]
     pub build_since: Option<u32>,
 
@@ -373,11 +394,7 @@ pub enum PatchAction {
 #[derive(Debug)]
 pub enum Action {
     Check,
-    Download {
-        path: PathBuf,
-        /// Backup-mirror build number when `--use-backup` is set.
-        backup_build: Option<u32>,
-    },
+    Download(PathBuf),
     /// Manual single-file download: URL, target directory, custom output filename.
     ManualDownload {
         url: String,
@@ -386,7 +403,12 @@ pub enum Action {
     },
     GetBitTorrent(Option<PathBuf>),
     /// Save the region's manifest file to the given path.
-    SaveManifest(PathBuf),
+    SaveManifest {
+        path: PathBuf,
+        /// When set, save one manifest per available build under
+        /// `<path>/<build>/` starting at this build.
+        build_since: Option<u32>,
+    },
     /// Regenerate a `client_all_files_list.dat` from a local client directory
     /// for the given CMS build.
     GenerateManifest {
@@ -424,21 +446,14 @@ impl Cli {
         }
 
         if self.use_backup {
-            if self.download.is_none() {
-                anyhow::bail!("--use-backup is only supported with --download");
+            if self.download.is_none() && !self.check {
+                anyhow::bail!("--use-backup is only supported with --download or --check");
             }
             if self.region == Region::Manual {
                 anyhow::bail!("--use-backup is not supported for region 'manual'");
             }
-            match self.build {
-                Some(crate::cms::BuildSelection::Specific(_)) => {}
-                Some(crate::cms::BuildSelection::Default) => anyhow::bail!(
-                    "--use-backup requires a numeric --build (e.g. --build 1256); \
-                     'default' cannot be resolved from the backup mirror"
-                ),
-                None => anyhow::bail!(
-                    "--use-backup requires --build <NUMBER> (e.g. --build 1256)"
-                ),
+            if self.download.is_some() && self.build_since.is_some() {
+                anyhow::bail!("--build-since cannot be combined with --download");
             }
         }
 
@@ -458,18 +473,7 @@ impl Cli {
                     output: self.output.as_deref().map(sanitize_path),
                 }
             } else {
-                let backup_build = if self.use_backup {
-                    match self.build {
-                        Some(crate::cms::BuildSelection::Specific(number)) => Some(number),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                Action::Download {
-                    path: sanitize_path(Path::new(arg)),
-                    backup_build,
-                }
+                Action::Download(sanitize_path(Path::new(arg)))
             }
         } else if self.get_bit_torrent {
             Action::GetBitTorrent(self.output.as_deref().map(sanitize_path))
@@ -481,7 +485,23 @@ impl Cli {
                      `cmsdl tms[_qa] --save-manifest <PATH>`"
                 );
             }
-            Action::SaveManifest(sanitize_path(path))
+            if self.build_since.is_some() {
+                if self.build.is_some() {
+                    anyhow::bail!(
+                        "--build and --build-since cannot be used together with --save-manifest"
+                    );
+                }
+                if !matches!(self.region, Region::Cms | Region::CmsCw) {
+                    anyhow::bail!(
+                        "--build-since with --save-manifest is only supported for region \
+                         'cms' (or 'cms_cw')"
+                    );
+                }
+            }
+            Action::SaveManifest {
+                path: sanitize_path(path),
+                build_since: self.build_since,
+            }
         } else if self.generate_manifest {
             if !matches!(self.region, Region::Cms | Region::CmsCw) {
                 anyhow::bail!(
@@ -679,11 +699,59 @@ mod tests {
             Some(PathBuf::from("out/client_all_files_list.dat"))
         );
         match cli.action().unwrap() {
-            Action::SaveManifest(path) => {
-                assert_eq!(path, PathBuf::from("out/client_all_files_list.dat"))
+            Action::SaveManifest { path, build_since } => {
+                assert_eq!(path, PathBuf::from("out/client_all_files_list.dat"));
+                assert_eq!(build_since, None);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_save_manifest_since_action() {
+        let cli = Cli::try_parse_from([
+            "cmsdl",
+            "cms",
+            "--save-manifest",
+            "manifests",
+            "--build-since",
+            "900",
+        ])
+        .unwrap();
+        match cli.action().unwrap() {
+            Action::SaveManifest { path, build_since } => {
+                assert_eq!(path, PathBuf::from("manifests"));
+                assert_eq!(build_since, Some(900));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_manifest_since_rejects_build_and_non_cms() {
+        let with_build = Cli::try_parse_from([
+            "cmsdl",
+            "cms",
+            "--save-manifest",
+            "manifests",
+            "--build-since",
+            "900",
+            "--build",
+            "1210",
+        ])
+        .unwrap();
+        assert!(with_build.action().is_err());
+
+        let tms = Cli::try_parse_from([
+            "cmsdl",
+            "tms",
+            "--save-manifest",
+            "manifests",
+            "--build-since",
+            "900",
+        ])
+        .unwrap();
+        assert!(tms.action().is_err());
     }
 
     #[test]
@@ -777,35 +845,54 @@ mod tests {
             "cmsdl", "tms", "--download", "/c", "--use-backup", "--build", "286",
         ])
         .unwrap();
+        assert!(cli.use_backup);
+        assert_eq!(cli.build, Some(crate::cms::BuildSelection::Specific(286)));
         match cli.action().unwrap() {
-            Action::Download { path, backup_build } => {
-                assert_eq!(path, PathBuf::from("/c"));
-                assert_eq!(backup_build, Some(286));
-            }
+            Action::Download(path) => assert_eq!(path, PathBuf::from("/c")),
             other => panic!("unexpected action: {other:?}"),
         }
     }
 
     #[test]
-    fn backup_download_requires_a_numeric_build() {
-        let no_build =
-            Cli::try_parse_from(["cmsdl", "cms", "--download", "/c", "--use-backup"]).unwrap();
-        assert!(no_build.action().is_err());
-
-        let default_build = Cli::try_parse_from([
-            "cmsdl", "cms", "--download", "/c", "--use-backup", "--build", "default",
-        ])
-        .unwrap();
-        assert!(default_build.action().is_err());
+    fn backup_download_without_build_uses_newest_mirrored() {
+        // `--build` is optional with `--use-backup`: the newest mirrored build
+        // is resolved at run time (via the GitHub API).
+        for build in [None, Some("default")] {
+            let mut args = vec!["cmsdl", "cms", "--download", "/c", "--use-backup"];
+            if let Some(build) = build {
+                args.extend(["--build", build]);
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.use_backup);
+            assert!(cli.action().is_ok());
+        }
     }
 
     #[test]
-    fn backup_requires_download_action() {
-        let cli = Cli::try_parse_from([
-            "cmsdl", "cms", "--check", "--use-backup", "--build", "1256",
+    fn parses_backup_check_action() {
+        let cli = Cli::try_parse_from(["cmsdl", "cms", "--check", "--use-backup"]).unwrap();
+        assert!(cli.use_backup);
+        assert!(matches!(cli.action().unwrap(), Action::Check));
+
+        let with_range = Cli::try_parse_from([
+            "cmsdl", "cms", "--check", "--use-backup", "--build-since", "1200",
         ])
         .unwrap();
+        assert_eq!(with_range.build_since, Some(1200));
+        assert!(with_range.action().is_ok());
+    }
+
+    #[test]
+    fn backup_requires_check_or_download() {
+        let cli = Cli::try_parse_from(["cmsdl", "cms", "--patch", "list", "--use-backup"])
+            .unwrap();
         assert!(cli.action().is_err());
+
+        let with_build_since_download = Cli::try_parse_from([
+            "cmsdl", "cms", "--download", "/c", "--use-backup", "--build-since", "1200",
+        ])
+        .unwrap();
+        assert!(with_build_since_download.action().is_err());
     }
 
     #[test]

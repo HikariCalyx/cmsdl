@@ -145,6 +145,18 @@ pub fn list_builds_since(allow_insecure: bool, proxy: Option<&str>, since: u32) 
     })
 }
 
+/// Save one client file list per build from `since` upward (CW endpoints).
+pub fn save_manifests_since(
+    since: u32,
+    dest_dir: &Path,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> anyhow::Result<Vec<u32>> {
+    crate::cms::with_config(CW_CONFIG, || {
+        crate::cms::save_manifests_since(since, dest_dir, allow_insecure, proxy)
+    })
+}
+
 /// Download client files for the CW region.
 #[allow(clippy::too_many_arguments)]
 pub fn download_client(target_dir: &Path, wz_only: bool, filter: Option<&FileFilter>, allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>, purge_wz_files: bool, prefetched: Option<(u32, String)>) -> anyhow::Result<()> {
