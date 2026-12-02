@@ -11,6 +11,7 @@ mod gui_downloader;
 mod gui_patch;
 mod is_hdd;
 mod keep_awake;
+mod launcher;
 mod locale;
 mod maintenance;
 mod manual;
@@ -178,6 +179,22 @@ fn main() -> Result<()> {
         std::process::exit(hdd as i32);
     }
 
+    // `is_launcher_running` is a stand-alone probe that checks whether the
+    // official V3 launcher (MxdLauncher.exe) is running from the given
+    // directory.  It takes a single path argument.
+    //
+    // NSIS callers can use either:
+    //   ExecWait '"cmsdl.exe" is_launcher_running "$INSTDIR"' $0  ; 0/1
+    //   nsExec::ExecToStack '"cmsdl.exe" is_launcher_running "$INSTDIR"'
+    //   Pop $0  ; exit code
+    //   Pop $1  ; stdout text: "0" or "1"
+    if std::env::args().nth(1).as_deref() == Some("is_launcher_running") {
+        let path = std::env::args().nth(2).unwrap_or_else(|| String::from("."));
+        let running = launcher::is_official_launcher_running(std::path::Path::new(&path));
+        println!("{}", running as u8);
+        std::process::exit(running as i32);
+    }
+
     let cli = Cli::parse();
 
     // `--json` output must stay machine-readable: suppress the warnings and
@@ -188,8 +205,9 @@ fn main() -> Result<()> {
     // another cmsdl process already holds the lock for this command, exit
     // immediately instead of starting a second copy of the same operation.
     // The guard keeps the lock file open (and locked) for the whole process and
-    // removes the file again once the operation finishes cleanly. `is_metered`
-    // / `is_hdd` return before this point and are therefore never affected.
+    // removes the file again once the operation finishes cleanly. The probe
+    // commands (`is_metered`, `is_hdd`, `is_launcher_running`) return before
+    // this point and are therefore never affected.
     let mut instance_lock = match single_instance::acquire() {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {

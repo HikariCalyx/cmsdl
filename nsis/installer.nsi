@@ -25,7 +25,7 @@ Unicode true
 !endif
 
 ; Version
-!define VERSION "4.0.3.1"
+!define VERSION "4.0.3.2"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client
@@ -106,6 +106,10 @@ Var BuildNumber
 Var BuildNumberCW
 ; Result of the upgrade-path check: "patch", "reinstall" or "abort".
 Var UpgradeAction
+; "1" when the CMS CW variant failed, so its shortcuts are skipped.
+Var CMSCWFailed
+; "1" when the last ReinstallVariant call failed.
+Var VariantOpFailed
 ; Heading prefix (client name + newline) for client-specific dialogs.
 Var UpgradeHeading
 ; Windows build detection (filled by GetWindowsBuild).
@@ -175,6 +179,7 @@ LangString STR_DO_NOT_INCLUDE_LR ${LANG_ENGLISH} "Do not include rslocalehook (S
 LangString STR_USE_CONSOLE_TYPE ${LANG_ENGLISH} "Use the console-type CMSDL interface"
 LangString STR_REMOVE_OFFICIAL_LAUNCHER ${LANG_ENGLISH} "Would you like to remove the official game launcher? Removing it does not affect game launching."
 LangString STR_REMOVE_OFFICIAL_LAUNCHER_UAC ${LANG_ENGLISH} "You're currently running official launcher, but you didn't close it. Once you finish closing, please click Retry."
+LangString STR_CLOSE_OFFICIAL_LAUNCHER ${LANG_ENGLISH} "Please close official V3 Launcher and click Retry. If you do not want to close it or cannot close it, click Abort to exit the installation."
 LangString STR_METERED_WARNING ${LANG_ENGLISH} "Your network connection is metered.$\nDownloading the game may incur additional costs.$\n$\nDo you want to continue?"
 LangString STR_IS_HDD_WARNING ${LANG_ENGLISH} "You are using a mechanical hard drive, and updating game files may be very slow.$\n$\nDo you want to continue?"
 LangString STR_VARIANT_TITLE ${LANG_ENGLISH} "Choose Game Variant"
@@ -241,6 +246,7 @@ LangString STR_DO_NOT_INCLUDE_LR ${LANG_SIMPCHINESE} "安装过程中不包含 r
 LangString STR_USE_CONSOLE_TYPE ${LANG_SIMPCHINESE} "使用命令行样式的CMSDL界面"
 LangString STR_REMOVE_OFFICIAL_LAUNCHER ${LANG_SIMPCHINESE} "您想要移除官方游戏启动器吗？移除该启动器不会影响启动游戏。"
 LangString STR_REMOVE_OFFICIAL_LAUNCHER_UAC ${LANG_SIMPCHINESE} "您当前正在运行官方启动器，但尚未关闭它。关闭后，请点击重试。"
+LangString STR_CLOSE_OFFICIAL_LAUNCHER ${LANG_SIMPCHINESE} "请关闭官方 V3 启动器后点击“重试”。若不愿关闭或无法关闭，可点击“取消”退出安装。"
 LangString STR_METERED_WARNING ${LANG_SIMPCHINESE} "您的网络连接为按流量计费的连接。$\n下载游戏可能会产生额外费用。$\n$\n您是否要继续？"
 LangString STR_IS_HDD_WARNING ${LANG_SIMPCHINESE} "您正在使用机械硬盘，游戏文件的更新可能会非常缓慢。$\n$\n您是否要继续？"
 LangString STR_VARIANT_TITLE ${LANG_SIMPCHINESE} "选择游戏版本"
@@ -388,6 +394,8 @@ Function .onInit
   StrCpy $NoShortcutFlag ""
   StrCpy $BuildNumber ""
   StrCpy $BuildNumberCW ""
+  StrCpy $CMSCWFailed ""
+  StrCpy $VariantOpFailed ""
 FunctionEnd
 
 ; ============================================================================
@@ -988,6 +996,41 @@ Function CheckQihoo360
 FunctionEnd
 
 ; ============================================================================
+; Official V3 launcher (MxdLauncher.exe) detection
+; ============================================================================
+
+; The official launcher keeps files in the installation directory mapped while
+; it runs, so downloading or patching into the same folder fails. The probe
+; reports 1 when an instance started from $INSTDIR is running.
+Function CheckOfficialLauncher
+  colLoop:
+  nsExec::Exec '"$INSTDIR\cmsdl.exe" is_launcher_running "$INSTDIR"'
+  Pop $R0   ; exit code: 1 = running, 0 = not running
+  StrCmp $R0 "1" colRunning colDone
+
+  colRunning:
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(STR_CLOSE_OFFICIAL_LAUNCHER)" IDRETRY colLoop
+  ; The user cannot close it - abort the installation.
+  Abort
+
+  colDone:
+FunctionEnd
+
+; ============================================================================
+; Leftover official-launcher update packages
+; ============================================================================
+
+; The official launcher stages its own patches in `update_pack` at the game
+; root. It is not part of the client manifest and is safe to delete, so it is
+; removed before every CMS download/patch operation. The copy under `mxd` is
+; removed too: a legacy (pre-`mxd`) installation is migrated into `mxd` before
+; the update runs, which moves the leftover folder along with it.
+Function RemoveUpdatePack
+  RMDir /r "$INSTDIR\update_pack"
+  RMDir /r "$INSTDIR\mxd\update_pack"
+FunctionEnd
+
+; ============================================================================
 ; Install directory write-permission check
 ; ============================================================================
 
@@ -1093,36 +1136,50 @@ FunctionEnd
 ; Reinstall the variant named by $R0: remove its data directory, download the
 ; full client, then patch to the latest version. The specified build version
 ; ($BuildFlag / $BuildFlagCW) is passed to the download when present.
+; On failure the error is reported and $VariantOpFailed is set to "1" so the
+; caller can decide how to continue (a failed CMS CW must not discard the CMS
+; results).
 Function ReinstallVariant
+  StrCpy $VariantOpFailed ""
   Call SetUpgradeHeading
   StrCmp $R0 "cms_cw" rvCW
 
   DetailPrint "$(STR_DOWNLOADING)"
   RMDir /r "$INSTDIR\mxd\Data"
   ExecWait '"$INSTDIR\cmsdl.exe" cms --download "$INSTDIR" $BuildFlag$NoGuiFlag$CloseFlag' $0
-  StrCmp $0 "0" +3
+  StrCmp $0 "0" rvCMSPatch rvCMSDownloadFailed
+  rvCMSDownloadFailed:
     MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_DOWNLOAD_FAILED)"
-    Abort
+    StrCpy $VariantOpFailed "1"
+    Return
+  rvCMSPatch:
   DetailPrint "$(STR_PATCHING)"
   ExecWait '"$INSTDIR\cmsdl.exe" cms --patch latest "$INSTDIR"$NoGuiFlag$CloseFlag' $0
-  StrCmp $0 "0" +3
+  StrCmp $0 "0" rvDone rvCMSPatchFailed
+  rvCMSPatchFailed:
     MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_PATCH_FAILED)"
-    Abort
-  Return
+    StrCpy $VariantOpFailed "1"
+    Return
 
   rvCW:
   DetailPrint "$(STR_DOWNLOADING_CMS_CW)"
   RMDir /r "$INSTDIR\mxdclassic\Maplestory_Classic_Data"
   ExecWait '"$INSTDIR\cmsdl.exe" cms_cw --download "$INSTDIR" $BuildFlagCW$NoGuiFlag$CloseFlag' $0
-  StrCmp $0 "0" +3
+  StrCmp $0 "0" rvCWDownloaded rvCWDownloadFailed
+  rvCWDownloadFailed:
     MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_DOWNLOAD_CMS_CW_FAILED)"
-    Abort
+    StrCpy $VariantOpFailed "1"
+    Return
+  rvCWDownloaded:
   DetailPrint "$(STR_PATCHING)"
   ExecWait '"$INSTDIR\cmsdl.exe" cms_cw --patch latest "$INSTDIR"$NoGuiFlag$CloseFlag' $0
-  StrCmp $0 "0" +3
-    MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_DOWNLOAD_CMS_CW_FAILED)"
-    Abort
-  Return
+  StrCmp $0 "0" rvDone rvCWReinstallPatchFailed
+  rvCWReinstallPatchFailed:
+    MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_PATCH_FAILED)"
+    StrCpy $VariantOpFailed "1"
+    Return
+
+  rvDone:
 FunctionEnd
 
 ; ============================================================================
@@ -1237,6 +1294,12 @@ Section "Install"
       ; Install the MSVC runtime first if cmsdl.exe cannot start without it.
       Call EnsureCmsdlRuntime
 
+      ; Refuse to continue while the official launcher still holds the files.
+      Call CheckOfficialLauncher
+
+      ; Drop the official launcher's staged patches before patching.
+      Call RemoveUpdatePack
+
       ; Extract rslocalehook files (only for non-Simplified-Chinese systems).
       ; The legacy Locale Remulator directory from earlier versions is removed.
       RMDir /r "$INSTDIR\LocaleRemulator"
@@ -1276,6 +1339,9 @@ Section "Install"
       upCMSNotAbort:
       StrCmp $UpgradeAction "reinstall" 0 upCMSPatch
         Call ReinstallVariant
+        ; A failed CMS reinstall leaves nothing to finish for this variant.
+        StrCmp $VariantOpFailed "1" 0 patchCMS_CW
+          Abort
         Goto patchCMS_CW
     upCMSPatch:
       DetailPrint "$(STR_PATCHING)"
@@ -1295,13 +1361,20 @@ Section "Install"
       upCWNotAbort:
       StrCmp $UpgradeAction "reinstall" 0 upCWPatch
         Call ReinstallVariant
+        ; A failed CMS CW reinstall must not discard the CMS result: skip the
+        ; CMS CW shortcut and finish the installation.
+        StrCmp $VariantOpFailed "1" 0 makeShortcuts
+          StrCpy $CMSCWFailed "1"
         Goto makeShortcuts
     upCWPatch:
       DetailPrint "$(STR_PATCHING)"
       ExecWait '"$INSTDIR\cmsdl.exe" cms_cw --patch latest "$INSTDIR"$NoGuiFlag$CloseFlag' $0
       StrCmp $0 "0" makeShortcuts
-        MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_DOWNLOAD_CMS_CW_FAILED)"
-        Abort
+        MessageBox MB_ICONSTOP "$UpgradeHeading$(STR_PATCH_FAILED)"
+        ; The user aborted (or the patch failed) after CMS was already updated,
+        ; so keep the CMS results and create its shortcut.
+        StrCpy $CMSCWFailed "1"
+        Goto makeShortcuts
 
   ; ----------------------------------------------------------------------
   ; INSTALL MODE
@@ -1312,6 +1385,12 @@ Section "Install"
 
     ; Install the MSVC runtime first if cmsdl.exe cannot start without it.
     Call EnsureCmsdlRuntime
+
+    ; Refuse to continue while the official launcher still holds the files.
+    Call CheckOfficialLauncher
+
+    ; Drop the official launcher's staged patches before downloading.
+    Call RemoveUpdatePack
 
     ; Registry + uninstaller - only when cms is selected.
     StrCmp $InstallCMS "1" 0 skipRegInfoInstall
@@ -1396,6 +1475,9 @@ Section "Install"
     ; Install the MSVC runtime first if cmsdl.exe cannot start without it.
     Call EnsureCmsdlRuntime
 
+    ; Drop the official launcher's staged patches before downloading.
+    Call RemoveUpdatePack
+
     ; Remove the SDO directory entirely.
     RMDir /r "$INSTDIR\mxd\SDO"
 
@@ -1437,6 +1519,8 @@ Section "Install"
       Abort
 
   checkCMSCWShortcut:
+    ; Skip the CMS CW shortcut when that variant failed.
+    StrCmp $CMSCWFailed "1" checkOfficialLauncher
     ; Create shortcuts for the CMS CW (classic) variant as well.
     StrCmp $InstallCMSCW "1" 0 checkOfficialLauncher
     nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" cms_cw --create-shortcut "$INSTDIR"$NoGuiFlag'
