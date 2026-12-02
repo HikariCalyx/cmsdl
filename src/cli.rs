@@ -31,6 +31,10 @@ pub struct Cli {
     ///
     /// With `manual` region this is a URL to download (must be under
     /// mxdver0.jijiagames.com or mxdcclient.jijiagames.com).
+    ///
+    /// If the origin server cannot serve the requested build (`--build`) or
+    /// its manifest cannot be fetched, the download falls back to the backup
+    /// mirrors automatically (see `--use-backup`).
     #[arg(long, value_name = "PATH|URL")]
     pub download: Option<String>,
 
@@ -89,6 +93,11 @@ pub struct Cli {
     /// (cms/cms_cw) lists the mirrored builds from that number upward. Only the
     /// manifest comes from the mirrors; client files are downloaded from the
     /// URLs recorded in it.
+    ///
+    /// With `--patch` (cms/cms_cw): files that could not be patched are
+    /// repaired from the mirrored manifest whose version matches the patch
+    /// target. This is never used automatically: without the flag, patching
+    /// only reads the origin server (as before).
     #[arg(long)]
     pub use_backup: bool,
 
@@ -100,6 +109,9 @@ pub struct Cli {
     ///
     /// For TMS, `latest` is resolved against both the production and the QA
     /// manifest, so a pre-release build is used when it is published there.
+    ///
+    /// Add `--use-backup` (cms/cms_cw) to repair patch failures from the
+    /// mirrored manifest instead of the origin server.
     #[arg(long, value_name = "VERSION|list")]
     pub patch: Option<String>,
 
@@ -239,7 +251,8 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Output the result as JSON (suppresses informational messages).
+    /// Output the result as JSON (suppresses informational messages and
+    /// warnings).
     ///
     /// With `--check`: prints a single JSON object with `region`, `build`,
     /// `version`, `files`, and `total_size` fields, or `{}` on failure.
@@ -305,8 +318,10 @@ pub struct Cli {
     pub build: Option<crate::cms::BuildSelection>,
 
     /// With `--check` (cms/cms_cw), list the builds from this number to the
-    /// latest. With `--check --use-backup`, list the mirrored builds from this
-    /// number upward instead.
+    /// latest, querying the origin server and the backup mirrors at the same
+    /// time; builds that only exist on the mirrors are marked `(backup)` in
+    /// the LAST-MODIFIED column. With `--check --use-backup`, list the
+    /// mirrored builds from this number upward instead.
     ///
     /// With `--save-manifest` (cms/cms_cw), save one manifest per available
     /// build from this number upward into `<PATH>/<build>/`, e.g.
@@ -451,8 +466,24 @@ impl Cli {
         }
 
         if self.use_backup {
-            if self.download.is_none() && !self.check {
-                anyhow::bail!("--use-backup is only supported with --download or --check");
+            if self
+                .patch
+                .as_deref()
+                .map_or(false, |value| value.eq_ignore_ascii_case("list"))
+            {
+                anyhow::bail!("--use-backup is not supported with `--patch list`");
+            }
+            let patch_apply = self.patch.is_some();
+            if self.download.is_none() && !self.check && !patch_apply {
+                anyhow::bail!(
+                    "--use-backup is only supported with --check, --download or --patch"
+                );
+            }
+            if patch_apply && !matches!(self.region, Region::Cms | Region::CmsCw) {
+                anyhow::bail!(
+                    "--use-backup with --patch is only supported for region 'cms' \
+                     (or 'cms_cw')"
+                );
             }
             if self.region == Region::Manual {
                 anyhow::bail!("--use-backup is not supported for region 'manual'");
@@ -678,7 +709,7 @@ fn is_bare_drive_spec(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Cli, Region};
+    use super::{Action, Cli, PatchAction, Region};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -898,6 +929,37 @@ mod tests {
         ])
         .unwrap();
         assert!(with_build_since_download.action().is_err());
+    }
+
+    #[test]
+    fn parses_backup_patch_action() {
+        for region in ["cms", "cms_cw"] {
+            let cli = Cli::try_parse_from([
+                "cmsdl",
+                region,
+                "--patch",
+                "latest",
+                "/c",
+                "--use-backup",
+            ])
+            .unwrap();
+            assert!(cli.use_backup);
+            match cli.action().unwrap() {
+                Action::Patch(PatchAction::Apply { version, target }) => {
+                    assert_eq!(version, "latest");
+                    assert_eq!(target, PathBuf::from("/c"));
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn backup_patch_is_cms_only() {
+        let cli =
+            Cli::try_parse_from(["cmsdl", "tms", "--patch", "latest", "/c", "--use-backup"])
+                .unwrap();
+        assert!(cli.action().is_err());
     }
 
     #[test]

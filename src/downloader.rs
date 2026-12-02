@@ -58,12 +58,53 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
         if !json {
             println!("scanning builds {since}+...");
         }
-        let builds = if region == Region::CmsCw {
-            cms_cw::list_builds_since(allow_insecure, proxy, since)?
-        } else {
-            cms::list_builds_since(allow_insecure, proxy, since)?
+        // Query the origin server and the backup mirrors at the same time. The
+        // listing is the union: builds only present on the mirrors are shown
+        // with `(backup)` in the LAST-MODIFIED column.
+        let (origin_result, backup_result) = std::thread::scope(|scope| {
+            let origin = scope.spawn(|| {
+                if region == Region::CmsCw {
+                    cms_cw::list_builds_since(allow_insecure, proxy, since)
+                } else {
+                    cms::list_builds_since(allow_insecure, proxy, since)
+                }
+            });
+            let backup = scope.spawn(|| {
+                crate::backup::available_builds(region, allow_insecure, proxy).map(|builds| {
+                    builds
+                        .into_iter()
+                        .filter(|number| *number >= since)
+                        .collect::<Vec<_>>()
+                })
+            });
+            (
+                origin.join().expect("origin build query panicked"),
+                backup.join().expect("backup build query panicked"),
+            )
+        });
+
+        let (origin_builds, backup_builds) = match (origin_result, backup_result) {
+            (Ok(origin), Ok(backup)) => (origin, backup),
+            (Ok(origin), Err(e)) => {
+                crate::diagln!("warning: cannot query the backup mirrors: {e:#}");
+                (origin, Vec::new())
+            }
+            (Err(e), Ok(backup)) => {
+                crate::diagln!(
+                    "warning: origin server build query failed ({e:#}); \
+                     listing backup builds only."
+                );
+                (Vec::new(), backup)
+            }
+            (Err(origin_err), Err(backup_err)) => bail!(
+                "failed to list builds from the origin server ({origin_err:#}) \
+                 or the backup mirrors ({backup_err:#})"
+            ),
         };
-        if builds.is_empty() {
+
+        let rows = merge_build_rows(region, origin_builds, backup_builds, allow_insecure, proxy);
+
+        if rows.is_empty() {
             if json {
                 println!("[]");
             } else {
@@ -72,15 +113,15 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
             return Ok(());
         }
         if json {
-            let list: Vec<serde_json::Value> = builds
+            let list: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|b| {
+                .map(|row| {
                     serde_json::json!({
-                        "build": b.number,
-                        "version": b.version,
-                        "version_view": b.version_view,
-                        "total_size": b.total_size,
-                        "last_modified": b.last_modified.as_deref()
+                        "build": row.number,
+                        "version": row.version,
+                        "version_view": row.version_view,
+                        "total_size": row.total_size,
+                        "last_modified": row.last_modified.as_deref()
                             .and_then(http_date_to_unix),
                     })
                 })
@@ -90,18 +131,23 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
             println!();
             println!("{:<8}  {:<12}  {:<8}  {:<12}  {}", "BUILD", "VERSION", "VIEW", "SIZE", "LAST-MODIFIED");
             println!("{:<8}  {:<12}  {:<8}  {:<12}  {}", "-----", "-------", "----", "----", "-------------");
-            for b in &builds {
+            for row in &rows {
+                let modified = if row.from_backup {
+                    "(backup)".to_owned()
+                } else {
+                    row.last_modified.clone().unwrap_or_else(|| "-".to_owned())
+                };
                 println!(
                     "{:<8}  {:<12}  {:<8}  {:<12}  {}",
-                    b.number,
-                    b.version,
-                    b.version_view.as_deref().unwrap_or("-"),
-                    human_readable_size(b.total_size),
-                    b.last_modified.as_deref().unwrap_or("-"),
+                    row.number,
+                    row.version,
+                    row.version_view.as_deref().unwrap_or("-"),
+                    human_readable_size(row.total_size),
+                    modified,
                 );
             }
             println!();
-            println!("{} build(s) from {since} to {}.", builds.len(), builds.last().map(|b| b.number).unwrap_or(since));
+            println!("{} build(s) from {since} to {}.", rows.len(), rows.last().map(|row| row.number).unwrap_or(since));
         }
         return Ok(());
     }
@@ -159,6 +205,90 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
     }
 
     Ok(())
+}
+
+/// A single row of a `--build-since` listing, possibly merged from both the
+/// origin server and the backup mirrors.
+struct BuildRow {
+    number: u32,
+    version: String,
+    version_view: Option<String>,
+    total_size: u64,
+    last_modified: Option<String>,
+    /// Set when the build is only available from the backup mirrors.
+    from_backup: bool,
+}
+
+/// Merge the official build list with the builds mirrored on the backup
+/// servers.  Official metadata wins when a build exists in both; builds that
+/// only exist on the mirrors are described using their mirrored manifest.
+fn merge_build_rows(
+    region: Region,
+    origin: Vec<cms::BuildInfo>,
+    backup_builds: Vec<u32>,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Vec<BuildRow> {
+    let origin_numbers: Vec<u32> = origin.iter().map(|info| info.number).collect();
+    let backup_only: Vec<u32> = backup_builds
+        .into_iter()
+        .filter(|number| !origin_numbers.contains(number))
+        .collect();
+
+    let mut rows: Vec<BuildRow> = origin
+        .into_iter()
+        .map(|info| BuildRow {
+            number: info.number,
+            version: info.version,
+            version_view: info.version_view,
+            total_size: info.total_size,
+            last_modified: info.last_modified,
+            from_backup: false,
+        })
+        .collect();
+
+    if !backup_only.is_empty() {
+        let mut manifests = Vec::with_capacity(backup_only.len());
+        let mut meta = Vec::with_capacity(backup_only.len());
+        for number in backup_only {
+            let contents = match crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy) {
+                Ok(contents) => contents,
+                Err(e) => {
+                    crate::diagln!("warning: skipping backup-only build {number}: {e:#}");
+                    continue;
+                }
+            };
+            match cms::parse_client_file_list_with_paths(&contents) {
+                Ok((info, _)) => {
+                    meta.push((number, info.version, info.total_size));
+                    manifests.push(contents);
+                }
+                Err(e) => crate::diagln!("warning: skipping backup-only build {number}: {e:#}"),
+            }
+        }
+
+        let views = if region == Region::Cms {
+            cms::resolve_version_views(allow_insecure, proxy, &manifests)
+        } else {
+            cms_cw::resolve_version_views(allow_insecure, proxy, &manifests)
+        };
+
+        rows.extend(
+            meta.into_iter()
+                .zip(views)
+                .map(|((number, version, total_size), version_view)| BuildRow {
+                    number,
+                    version,
+                    version_view,
+                    total_size,
+                    last_modified: None,
+                    from_backup: true,
+                }),
+        );
+    }
+
+    rows.sort_by_key(|row| row.number);
+    rows
 }
 
 /// Check a CMS/CMS CW build, falling back to the backup mirrors when the origin
@@ -270,7 +400,7 @@ fn fetch_cms_index(
         })?,
     };
 
-    eprintln!(
+    crate::diagln!(
         "warning: origin server check failed ({origin_err:#}); \
          falling back to the backup mirror for build {number}."
     );
@@ -524,6 +654,128 @@ fn resolve_backup_build(
     }
 }
 
+/// Print a download note to the console, or to the GUI log in GUI mode.
+fn report_download_note(message: &str) {
+    if crate::progress::dl_active() {
+        crate::progress::dl_log(message);
+    } else {
+        println!("{message}");
+    }
+}
+
+/// Print a download warning to stderr, or to the GUI log in GUI mode.
+fn report_download_warning(message: &str) {
+    if crate::progress::dl_active() {
+        crate::progress::dl_log(message);
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+/// Resolve the CMS/CMS CW manifest for a download.
+///
+/// With `--use-backup`, or when the origin server cannot serve the requested
+/// build (e.g. a hidden build), the manifest is read from the backup mirrors.
+fn resolve_cms_download_manifest(
+    region: Region,
+    build: Option<cms::BuildSelection>,
+    use_backup: bool,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<(u32, String)> {
+    if use_backup {
+        let number = resolve_backup_build(region, build, allow_insecure, proxy)?;
+        report_download_note(&format!("using the backup manifest for build {number}."));
+        return Ok((
+            number,
+            crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)?,
+        ));
+    }
+
+    if build.is_none() {
+        println!("scanning for the latest build version...");
+    }
+
+    let origin = match region {
+        Region::Cms => cms::get_client_file_list_manifest(allow_insecure, proxy, build),
+        Region::CmsCw => cms_cw::get_client_file_list_manifest(allow_insecure, proxy, build),
+        _ => bail!("manifest resolution is only used for 'cms' and 'cms_cw'"),
+    };
+
+    match origin {
+        Ok(manifest) => Ok(manifest),
+        Err(origin_err) => {
+            let number = match build {
+                Some(cms::BuildSelection::Specific(number)) => number,
+                _ => crate::backup::latest_build(region, allow_insecure, proxy)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the origin server could not provide this build ({origin_err:#}) and no \
+                         builds are mirrored for region '{region}'"
+                    )
+                })?,
+            };
+            report_download_warning(&format!(
+                "warning: origin server download failed ({origin_err:#}); \
+                 falling back to the backup mirror for build {number}."
+            ));
+            let contents =
+                crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)
+                    .with_context(|| {
+                        format!(
+                            "the origin server could not provide this build ({origin_err:#}) and \
+                             the backup mirror could not provide build {number}"
+                        )
+                    })?;
+            Ok((number, contents))
+        }
+    }
+}
+
+/// Resolve the TMS/TMS QA product manifest for a download.
+///
+/// With `--use-backup`, or when the origin server cannot be queried, the
+/// manifest is read from the newest mirrored build.
+fn resolve_tms_download_manifest(
+    region: Region,
+    build: Option<cms::BuildSelection>,
+    use_backup: bool,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<crate::tms::ProductInfo> {
+    let qa = region.is_tms_qa();
+
+    if use_backup {
+        let number = resolve_backup_build(region, build, allow_insecure, proxy)?;
+        report_download_note(&format!("using the backup manifest for build {number}."));
+        return crate::backup::fetch_product_info(region, number, allow_insecure, proxy);
+    }
+
+    let agent = crate::net::agent(allow_insecure, proxy);
+    match tms::get_product_info(&agent, qa) {
+        Ok(info) => Ok(info),
+        Err(origin_err) => {
+            let number = crate::backup::latest_build(region, allow_insecure, proxy)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the origin server could not provide the TMS manifest ({origin_err:#}) \
+                         and no builds are mirrored for region '{region}'"
+                    )
+                })?;
+            report_download_warning(&format!(
+                "warning: origin server download failed ({origin_err:#}); \
+                 falling back to the backup mirror for build {number}."
+            ));
+            crate::backup::fetch_product_info(region, number, allow_insecure, proxy)
+                .with_context(|| {
+                    format!(
+                        "the origin server could not provide the TMS manifest ({origin_err:#}) \
+                         and the backup mirror could not provide build {number}"
+                    )
+                })
+        }
+    }
+}
+
 /// Return `(count, total_size)` for the subset of `entries` that match
 /// `filter`, or the precomputed `(all_count, all_size)` when no filter is set.
 fn filtered_totals(
@@ -664,16 +916,28 @@ pub(crate) fn run_download_core(
         crate::plog!("warning: target drive is a mechanical hard disk (HDD); download may be slower than on an SSD.");
     }
 
-    let backup_build = if use_backup {
-        let number = resolve_backup_build(region, build, allow_insecure, proxy)?;
-        let message = format!("using the backup manifest for build {number}.");
-        if crate::progress::dl_active() {
-            // GUI download: the console is hidden, so record it in the log.
-            crate::progress::dl_log(&message);
-        } else {
-            println!("{message}");
-        }
-        Some(number)
+    // Resolve the manifest before touching the target directory, so a missing
+    // build fails cleanly (and can fall back to the backup mirrors).
+    crate::progress::dl_scanning();
+    let cms_manifest: Option<(u32, String)> = if matches!(region, Region::Cms | Region::CmsCw) {
+        Some(resolve_cms_download_manifest(
+            region,
+            build,
+            use_backup,
+            allow_insecure,
+            proxy,
+        )?)
+    } else {
+        None
+    };
+    let tms_manifest: Option<crate::tms::ProductInfo> = if region.is_tms() {
+        Some(resolve_tms_download_manifest(
+            region,
+            build,
+            use_backup,
+            allow_insecure,
+            proxy,
+        )?)
     } else {
         None
     };
@@ -685,75 +949,36 @@ pub(crate) fn run_download_core(
         .with_context(|| format!("failed to create sentinel file {}", sentinel.display()))?;
 
     match region {
-        Region::Cms => {
-            let prefetched = match backup_build {
-                Some(number) => Some((
-                    number,
-                    crate::backup::fetch_client_file_list(
-                        region,
-                        number,
-                        allow_insecure,
-                        proxy,
-                    )?,
-                )),
-                None => None,
-            };
-            cms::download_client(
-                path,
-                wz_only,
-                filter,
-                allow_insecure,
-                proxy,
-                build,
-                purge_wz_files,
-                prefetched,
-            )?
-        }
-        Region::CmsCw => {
-            let prefetched = match backup_build {
-                Some(number) => Some((
-                    number,
-                    crate::backup::fetch_client_file_list(
-                        region,
-                        number,
-                        allow_insecure,
-                        proxy,
-                    )?,
-                )),
-                None => None,
-            };
-            cms_cw::download_client(
-                path,
-                wz_only,
-                filter,
-                allow_insecure,
-                proxy,
-                build,
-                purge_wz_files,
-                prefetched,
-            )?
-        }
-        region @ (Region::Tms | Region::TmsQa) => {
-            let prefetched = match backup_build {
-                Some(number) => Some(crate::backup::fetch_product_info(
-                    region,
-                    number,
-                    allow_insecure,
-                    proxy,
-                )?),
-                None => None,
-            };
-            tms::download_client(
-                path,
-                wz_only,
-                filter,
-                allow_insecure,
-                proxy,
-                purge_wz_files,
-                region.is_tms_qa(),
-                prefetched,
-            )?
-        }
+        Region::Cms => cms::download_client(
+            path,
+            wz_only,
+            filter,
+            allow_insecure,
+            proxy,
+            build,
+            purge_wz_files,
+            cms_manifest,
+        )?,
+        Region::CmsCw => cms_cw::download_client(
+            path,
+            wz_only,
+            filter,
+            allow_insecure,
+            proxy,
+            build,
+            purge_wz_files,
+            cms_manifest,
+        )?,
+        region @ (Region::Tms | Region::TmsQa) => tms::download_client(
+            path,
+            wz_only,
+            filter,
+            allow_insecure,
+            proxy,
+            purge_wz_files,
+            region.is_tms_qa(),
+            tms_manifest,
+        )?,
         Region::Manual => {
             bail!("--download with 'manual' requires a URL; use `cmsdl manual --download <url> <dir>`")
         }
@@ -1032,7 +1257,8 @@ pub fn patch_list(
 /// When `launch_after` is set, the client is launched once patching completes
 /// successfully. When `lrhook` is also set, the client is launched through
 /// rslocalehook if its files are present. Only the CMS region supports
-/// patching.
+/// patching. With `use_backup` (cms/cms_cw), corrupted files are repaired from
+/// the backup mirror manifest matching the target version.
 pub fn patch_apply(
     region: Region,
     version: &str,
@@ -1046,13 +1272,14 @@ pub fn patch_apply(
     close_after_finishing: bool,
     keep_old_wz_files: bool,
     maint_id: Option<u64>,
+    use_backup: bool,
 ) -> Result<()> {
     match region {
         Region::Cms => {
-            patch_apply_cms(target, version, launch_after, allow_insecure, proxy, purge_wz_files, lrhook, no_gui, close_after_finishing, keep_old_wz_files, region, maint_id)?;
+            patch_apply_cms(target, version, launch_after, allow_insecure, proxy, purge_wz_files, lrhook, no_gui, close_after_finishing, keep_old_wz_files, region, maint_id, use_backup)?;
         }
         Region::CmsCw => {
-            patch_apply_cms_cw(target, version, launch_after, allow_insecure, proxy, purge_wz_files, no_gui, close_after_finishing, keep_old_wz_files, region, maint_id)?;
+            patch_apply_cms_cw(target, version, launch_after, allow_insecure, proxy, purge_wz_files, no_gui, close_after_finishing, keep_old_wz_files, region, maint_id, use_backup)?;
         }
         region @ (Region::Tms | Region::TmsQa) => {
             patch_apply_tms(target, version, launch_after, allow_insecure, proxy, purge_wz_files, no_gui, close_after_finishing, region, maint_id)?;
@@ -1123,6 +1350,7 @@ fn patch_apply_cms(
     keep_old_wz_files: bool,
     region: Region,
     maint_id: Option<u64>,
+    use_backup: bool,
 ) -> Result<()> {
     let sentinel = target.join(format!(".incomplete_{region}"));
     if sentinel.exists() {
@@ -1131,7 +1359,7 @@ fn patch_apply_cms(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::Cms, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
+        download(Region::Cms, target, false, None, allow_insecure, proxy, None, use_backup, false, no_gui, false, None)?;
         create_shortcut(Region::Cms, target, lrhook, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             crate::cms_patch::launch_client(target, lrhook)?;
@@ -1143,7 +1371,7 @@ fn patch_apply_cms(
     if use_gui {
         return crate::gui_patch::run_gui_patch(
             target, version, launch_after, allow_insecure, proxy, purge_wz_files, lrhook,
-            close_after_finishing, keep_old_wz_files, region, maint_id,
+            close_after_finishing, keep_old_wz_files, region, maint_id, use_backup,
         );
     }
 
@@ -1151,7 +1379,7 @@ fn patch_apply_cms(
         "cmsdl {VERSION}: patching region '{region}' client at '{}' up to '{version}'.",
         target.display()
     );
-    let outcome = crate::cms_patch::apply_patches(target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files)?;
+    let outcome = crate::cms_patch::apply_patches(region, target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files, use_backup)?;
     if matches!(outcome, crate::cms_patch::PatchOutcome::Updated) {
         crate::nxoverlay::clear_nxoverlay();
     }
@@ -1175,6 +1403,7 @@ fn patch_apply_cms_cw(
     keep_old_wz_files: bool,
     region: Region,
     maint_id: Option<u64>,
+    use_backup: bool,
 ) -> Result<()> {
     if keep_old_wz_files {
         bail!("--keep-old-wz-files is not supported for region 'cms_cw'");
@@ -1187,7 +1416,7 @@ fn patch_apply_cms_cw(
              performing a full client download instead of patching.",
             sentinel.display()
         );
-        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, false, false, no_gui, false, None)?;
+        download(Region::CmsCw, target, false, None, allow_insecure, proxy, None, use_backup, false, no_gui, false, None)?;
         create_shortcut(Region::CmsCw, target, false, no_gui, close_after_finishing)?;
         if launch_after && !skip_launch_for_pending_update() {
             cms_cw::launch_client(target)?;
@@ -1199,7 +1428,7 @@ fn patch_apply_cms_cw(
     if use_gui {
         return crate::gui_patch::run_gui_patch(
             target, version, launch_after, allow_insecure, proxy, purge_wz_files, false,
-            close_after_finishing, keep_old_wz_files, region, maint_id,
+            close_after_finishing, keep_old_wz_files, region, maint_id, use_backup,
         );
     }
 
@@ -1208,7 +1437,7 @@ fn patch_apply_cms_cw(
         target.display()
     );
     let outcome = crate::cms::with_config(cms_cw::CW_CONFIG, || {
-        crate::cms_patch::apply_patches(target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files)
+        crate::cms_patch::apply_patches(region, target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files, use_backup)
     })?;
     if matches!(outcome, crate::cms_patch::PatchOutcome::Updated) {
         crate::nxoverlay::clear_nxoverlay();
@@ -1268,7 +1497,7 @@ fn patch_apply_tms(
         // TMS: no lrhook, no keep_old_wz_files support.
         return crate::gui_patch::run_gui_patch(
             target, version, launch_after, allow_insecure, proxy, purge_wz_files, false,
-            close_after_finishing, false, region, maint_id,
+            close_after_finishing, false, region, maint_id, false,
         );
     }
 

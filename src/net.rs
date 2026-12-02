@@ -24,7 +24,7 @@ pub fn agent_builder(allow_insecure: bool, proxy: Option<&str>) -> AgentBuilder 
     if let Some(url) = proxy {
         match ureq::Proxy::new(url) {
             Ok(p) => builder = builder.proxy(p),
-            Err(e) => eprintln!(
+            Err(e) => crate::diagln!(
                 "warning: invalid proxy '{url}': {e}; connecting directly instead."
             ),
         }
@@ -45,7 +45,8 @@ pub fn agent(allow_insecure: bool, proxy: Option<&str>) -> ureq::Agent {
 /// - `Some(Some(url))`: use `url`, defaulting to an `http://` scheme when none
 ///   is given.
 ///
-/// The chosen proxy (or lack of one) is reported to stderr.
+/// The chosen proxy (or lack of one) is reported to stderr unless diagnostics
+/// are suppressed (see [`crate::diag`]).
 pub fn resolve_proxy(arg: Option<&Option<String>>) -> Option<String> {
     match arg {
         None => None,
@@ -54,16 +55,16 @@ pub fn resolve_proxy(arg: Option<&Option<String>>) -> Option<String> {
             match explicit {
                 Some(url) => {
                     let url = normalize_proxy_url(url);
-                    eprintln!("using proxy: {url}");
+                    crate::diagln!("using proxy: {url}");
                     Some(url)
                 }
                 None => match system_proxy() {
                     Some(url) => {
-                        eprintln!("using system proxy: {url}");
+                        crate::diagln!("using system proxy: {url}");
                         Some(url)
                     }
                     None => {
-                        eprintln!("no system proxy configured; connecting directly.");
+                        crate::diagln!("no system proxy configured; connecting directly.");
                         None
                     }
                 },

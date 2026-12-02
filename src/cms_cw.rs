@@ -68,6 +68,19 @@ pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, buil
     })
 }
 
+/// Resolve a build and fetch the raw client file list contents (CW endpoints).
+///
+/// Returns the build number and the manifest text.
+pub fn get_client_file_list_manifest(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<crate::cms::BuildSelection>,
+) -> anyhow::Result<(u32, String)> {
+    crate::cms::with_config(CW_CONFIG, || {
+        crate::cms::get_client_file_list_manifest(allow_insecure, proxy, build)
+    })
+}
+
 /// Fetch the raw client file list contents (CW endpoints).
 pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<String> {
     crate::cms::with_config(CW_CONFIG, || {

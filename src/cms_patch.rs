@@ -24,6 +24,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use md5::{Digest, Md5};
 
+use crate::cli::Region;
 use crate::cms;
 use crate::miniwzlib;
 use crate::plog;
@@ -946,13 +947,20 @@ pub enum PatchOutcome {
 /// The starting point is taken from `<target>/mxd/LocalVersion3.xml` when
 /// present and known; otherwise every patch up to the target version is
 /// applied in order.
+///
+/// With `use_backup`, corrupted files are repaired from the backup mirror
+/// manifest whose version matches the target version instead of the origin
+/// server's newest full index.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_patches(
+    region: Region,
     target_dir: &Path,
     max_version: &str,
     allow_insecure: bool,
     proxy: Option<&str>,
     purge_wz_files: bool,
     keep_old_wz_files: bool,
+    use_backup: bool,
 ) -> Result<PatchOutcome> {
     // Prevent the system from sleeping while patching.
     let _awake = crate::keep_awake::KeepAwake::new();
@@ -1157,7 +1165,9 @@ pub fn apply_patches(
     // Clean up the working directory.
     let _ = std::fs::remove_dir_all(target_dir.join("patchdata"));
 
-    // 6. Report, and optionally repair corrupted files from the latest index.
+    // 6. Report, and optionally repair corrupted files (from the origin
+    //    server's latest index, or from the mirrored manifest with
+    //    `--use-backup`).
     if last_corrupted.is_empty() {
         plog!("patching successful: now at version {final_version}.");
         cleanup_keep_old_wz_marker(target_dir);
@@ -1171,10 +1181,30 @@ pub fn apply_patches(
         plog!("  {f}");
     }
 
-    if max_version.eq_ignore_ascii_case("latest") {
-        plog!("\nrepairing corrupted files from the latest full index...");
-        let mut still_failed =
-            cms::replace_files_from_latest(target_dir, &last_corrupted, allow_insecure, proxy)?;
+    // `--use-backup` repairs from the mirrored manifest whose header matches
+    // the target version, so a build hidden from the origin server is not
+    // "repaired" with older files from the origin's newest index.
+    let mut mirrored_manifest: Option<(u32, String)> = None;
+    if use_backup || max_version.eq_ignore_ascii_case("latest") {
+        let mut still_failed = if use_backup {
+            plog!("\nrepairing corrupted files from the backup manifest...");
+            let (number, contents) =
+                cms::backup_manifest_for_version(region, &final_version, allow_insecure, proxy)?;
+            plog!("using mirrored build {number} (version {final_version}).");
+            let failed = cms::replace_files_from_manifest(
+                target_dir,
+                &last_corrupted,
+                number,
+                &contents,
+                allow_insecure,
+                proxy,
+            )?;
+            mirrored_manifest = Some((number, contents));
+            failed
+        } else {
+            plog!("\nrepairing corrupted files from the latest full index...");
+            cms::replace_files_from_latest(target_dir, &last_corrupted, allow_insecure, proxy)?
+        };
 
         // If the latest full client didn't have every file (e.g. the full
         // client for the post-patch version hasn't been published yet), fall
@@ -1330,7 +1360,10 @@ pub fn apply_patches(
     // Purge stray files under mxd/Data/ that are not in the latest manifest.
     if purge_wz_files && max_version.eq_ignore_ascii_case("latest") {
         plog!("");
-        cms::purge_wz_files_after_patch(target_dir, allow_insecure, proxy)?;
+        match &mirrored_manifest {
+            Some((_, contents)) => cms::purge_wz_files_with_manifest(target_dir, contents)?,
+            None => cms::purge_wz_files_after_patch(target_dir, allow_insecure, proxy)?,
+        }
     }
 
     cleanup_keep_old_wz_marker(target_dir);

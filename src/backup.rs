@@ -104,7 +104,7 @@ pub fn available_builds(
         {
             Ok(mut found) => builds.append(&mut found),
             Err(e) => {
-                eprintln!("warning: cannot query the {} mirror: {e:#}", mirror.label);
+                crate::diagln!("warning: cannot query the {} mirror: {e:#}", mirror.label);
                 errors.push(format!("{}: {e:#}", mirror.label));
             }
         }
@@ -172,7 +172,7 @@ fn fetch_manifest_bytes(
         match http_get_bytes(&agent, &url) {
             Ok(bytes) => return Ok(bytes),
             Err(e) => {
-                eprintln!("warning: {label} mirror has no manifest for build {build}: {e:#}");
+                crate::diagln!("warning: {label} mirror has no manifest for build {build}: {e:#}");
                 errors.push(format!("{label}: {e:#}"));
             }
         }

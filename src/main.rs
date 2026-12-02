@@ -3,6 +3,7 @@ mod cli;
 mod cms;
 mod cms_cw;
 mod cms_patch;
+mod diag;
 mod downloader;
 mod filter;
 mod gui;
@@ -179,6 +180,10 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // `--json` output must stay machine-readable: suppress the warnings and
+    // notices that would otherwise be written to stderr.
+    diag::set_quiet(cli.json);
+
     // Prevent the exact same command line from running twice at once: if
     // another cmsdl process already holds the lock for this command, exit
     // immediately instead of starting a second copy of the same operation.
@@ -287,6 +292,7 @@ fn main() -> Result<()> {
             cli.close_after_finishing,
             cli.keep_old_wz_files,
             cli.maintid,
+            cli.use_backup,
         )?,
         Action::CreateShortcut(path) => downloader::create_shortcut(cli.region, &path, cli.lrhook, cli.no_gui, cli.close_after_finishing)?,
         Action::CreatePatch { old_dir, new_dir, out_file } => {

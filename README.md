@@ -179,6 +179,19 @@ The manifest is mirrored in `HikariCalyx/cmsdl_manifest` on GitHub and Gitee. Co
 
 The same fallback applies without `--use-backup`: if `--check --build <NUMBER>` names a build the origin server no longer serves (for example a hidden build such as 1256), cmsdl reads that build from the backup mirrors automatically and marks the result `(backup)`. When the origin server cannot be queried at all and no `--build` is given, the newest mirrored build is used instead.
 
+`--check --build-since` queries the origin server and the mirrors at the same time and lists their union. Builds that only exist on the mirrors (for example a hidden build) are shown with `(backup)` in the `LAST-MODIFIED` column; the JSON form keeps the usual schema and reports `"last_modified": null` for them. With `--json`, warnings and other diagnostics are not written to stderr at all:
+```bash
+./cmsdl cms --check --build-since 1200
+```
+
+`--download` behaves the same way: when the origin server cannot serve the requested build (or the TMS manifest cannot be fetched), the client is downloaded using the backup manifest. If neither the origin nor the mirrors can provide the build, the target directory is left without an `.incomplete` marker.
+
+Patching never uses the mirrors unless asked to. With `--patch --use-backup` (cms/cms_cw), files that could not be patched are repaired from the mirrored manifest **whose version matches the patch target**, instead of the origin server's newest full index (which may be an older build, e.g. 1210 while the target is 0.0.0.39/1256):
+```bash
+./cmsdl cms --patch latest /path/to/cms/client --use-backup
+```
+Because the manifest is matched by version, this also repairs an explicit target (e.g. `--patch 0.0.0.39`), and `--purge-wz-files` uses the same manifest so newer files are not treated as stray. If no mirrored build publishes the target version, patching fails with that error instead of mixing versions. Without the flag the previous behavior is unchanged.
+
 ### Upgrade path check
 Before patching, check whether the incremental patches needed to reach a version are actually smaller than downloading the full client for that version:
 ```bash

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::cli::Region;
 use crate::plog;
 
 /// Number of files downloaded concurrently.
@@ -545,19 +546,31 @@ pub struct ClientFileList {
     pub file_count: usize,
 }
 
-/// Fetch the raw `client_all_files_list.dat` contents for the selected build.
+/// Resolve a build and fetch the raw `client_all_files_list.dat` contents.
 ///
 /// When `build` is `Some(BuildSelection::Specific(n))`, the manifest for build
 /// `n` is fetched directly and an error is returned if that build does not exist
 /// on the server. `Some(BuildSelection::Default)` uses the build advertised by
 /// the launcher's initial file list. When `build` is `None`, the latest build
 /// is discovered by exhaustive search.
-pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<String> {
+///
+/// Returns the build number and the manifest text.
+pub fn get_client_file_list_manifest(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<BuildSelection>,
+) -> Result<(u32, String)> {
     let agent = crate::net::agent(allow_insecure, proxy);
     let challenge_code = get_challenge_key(&agent).context("failed to obtain challenge code")?;
 
-    let (_, contents) = fetch_build_and_contents(&agent, &challenge_code, build)?;
-    Ok(contents)
+    fetch_build_and_contents(&agent, &challenge_code, build)
+}
+
+/// Fetch the raw `client_all_files_list.dat` contents for the selected build.
+///
+/// See [`get_client_file_list_manifest`] for the meaning of `build`.
+pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<String> {
+    Ok(get_client_file_list_manifest(allow_insecure, proxy, build)?.1)
 }
 
 /// Regenerate a `client_all_files_list.dat` from the files installed under
@@ -2433,6 +2446,14 @@ pub fn purge_wz_files_after_patch(
     let contents =
         http_get_text(&agent, &url).context("failed to download client file list for purge")?;
 
+    purge_wz_files_with_manifest(target_dir, &contents)
+}
+
+/// Purge stray files using an already-fetched client file list.
+///
+/// Used by `--patch --use-backup`, where the manifest comes from a backup
+/// mirror instead of the origin server.
+pub(crate) fn purge_wz_files_with_manifest(target_dir: &Path, contents: &str) -> Result<()> {
     let mut lines = contents.lines().filter(|l| !l.trim().is_empty());
     let _header = lines.next().context("client file list is empty")?;
     let entries: Vec<FileEntry> = lines.map(parse_entry).collect::<Result<_>>()?;
@@ -2802,6 +2823,63 @@ pub(crate) fn replace_files_from_latest(
     replace_files_from_build(target_dir, rel_paths, number, &agent, &challenge)
 }
 
+/// Fetch the mirrored manifest whose header version equals `version`.
+///
+/// Builds are probed newest first; mirrors that cannot serve a build are
+/// skipped with a warning. This is used by `--patch --use-backup` so corrupted
+/// files are repaired with the exact target build even when the origin server
+/// no longer publishes that build's file list.
+pub(crate) fn backup_manifest_for_version(
+    region: Region,
+    version: &str,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<(u32, String)> {
+    let builds = crate::backup::available_builds(region, allow_insecure, proxy)?;
+    pick_manifest_for_version(&builds, version, |number| {
+        crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)
+    })?
+    .ok_or_else(|| {
+        anyhow!(
+            "no mirrored build publishes version {version} for region '{}'; \
+             cannot repair corrupted files from the backup manifest",
+            region.code()
+        )
+    })
+}
+
+/// Return the newest build whose manifest header carries `version`.
+fn pick_manifest_for_version(
+    builds: &[u32],
+    version: &str,
+    mut fetch: impl FnMut(u32) -> Result<String>,
+) -> Result<Option<(u32, String)>> {
+    let mut newest_first = builds.to_vec();
+    newest_first.sort_unstable_by(|a, b| b.cmp(a));
+    for number in newest_first {
+        match fetch(number) {
+            Ok(contents) => {
+                if manifest_header_version(&contents) == Some(version) {
+                    return Ok(Some((number, contents)));
+                }
+            }
+            Err(e) => crate::diagln!("warning: cannot read mirrored build {number}: {e:#}"),
+        }
+    }
+    Ok(None)
+}
+
+/// Version string of a client file list header (`<url>|<product_id>|<version>`).
+pub(crate) fn manifest_header_version(contents: &str) -> Option<&str> {
+    contents
+        .lines()
+        .next()?
+        .rsplit('|')
+        .next()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+}
+
 /// Download specific files from the full client index of a given build
 /// `number`, overwriting any existing copies under `target_dir`.
 ///
@@ -2824,7 +2902,52 @@ pub(crate) fn replace_files_from_build(
     let list_url = build_signed_url(challenge, list_time, &client_file_list_path(number));
     let contents =
         http_get_text(agent, &list_url).context("failed to download client file list")?;
+    replace_files_from_manifest_with(
+        target_dir,
+        rel_paths,
+        &contents,
+        &format!("build {number}"),
+        agent,
+        challenge,
+    )
+}
 
+/// Repair files using a manifest that was fetched elsewhere (e.g. from a
+/// backup mirror).
+///
+/// `number` is the build the manifest describes and is only used for logging.
+pub(crate) fn replace_files_from_manifest(
+    target_dir: &Path,
+    rel_paths: &[String],
+    number: u32,
+    contents: &str,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<Vec<String>> {
+    let agent = crate::net::agent_builder(allow_insecure, proxy)
+        .timeout_read(STALL_TIMEOUT)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .build();
+    let challenge = get_challenge_key(&agent).context("failed to obtain challenge code")?;
+    replace_files_from_manifest_with(
+        target_dir,
+        rel_paths,
+        contents,
+        &format!("mirrored build {number}"),
+        &agent,
+        &challenge,
+    )
+}
+
+/// Download the requested files listed in `contents` (a `client_all_files_list.dat`).
+fn replace_files_from_manifest_with(
+    target_dir: &Path,
+    rel_paths: &[String],
+    contents: &str,
+    source: &str,
+    agent: &ureq::Agent,
+    challenge: &str,
+) -> Result<Vec<String>> {
     let mut lines = contents.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().context("client file list is empty")?;
     let version = header
@@ -2862,7 +2985,7 @@ pub(crate) fn replace_files_from_build(
 
     let workers = PARALLEL_FILES.min(work.len()).max(1);
     plog!(
-        "repairing {} file(s) from build {number} ({version}) \
+        "repairing {} file(s) from {source} ({version}) \
          using {workers} threads x up to {SEGMENTS_PER_FILE} segments each...",
         work.len()
     );
@@ -3039,6 +3162,57 @@ mod tests {
         assert_eq!(info.version, "0.0.0.15");
         assert_eq!(info.file_count, 3);
         assert_eq!(info.total_size, 1000);
+    }
+
+    #[test]
+    fn manifest_header_version_reads_last_field() {
+        assert_eq!(
+            manifest_header_version("https://host/path|5|0.0.0.39\nmxd\\a|1|ABC"),
+            Some("0.0.0.39")
+        );
+        assert_eq!(manifest_header_version(""), None);
+        assert_eq!(manifest_header_version("https://host/path|5|"), None);
+    }
+
+    #[test]
+    fn picks_newest_mirrored_build_for_version() {
+        let builds = [1200, 1210, 1256];
+        let (number, contents) = pick_manifest_for_version(&builds, "0.0.0.39", |number| match number {
+            1256 => Ok("https://h/p|5|0.0.0.39\nmxd\\a|1|ABC".to_owned()),
+            1210 => Ok("https://h/p|5|0.0.0.38\nmxd\\a|1|DEF".to_owned()),
+            _ => Err(anyhow!("missing build {number}")),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(number, 1256);
+        assert!(contents.contains("0.0.0.39"));
+
+        // A build that cannot be fetched is skipped, not fatal.
+        let builds = [1200, 1210];
+        let (number, _) = pick_manifest_for_version(&builds, "0.0.0.38", |number| match number {
+            1210 => Ok("https://h/p|5|0.0.0.38\nmxd\\a|1|DEF".to_owned()),
+            1200 => Ok("https://h/p|5|0.0.0.37\nmxd\\a|1|GHI".to_owned()),
+            _ => Err(anyhow!("missing build {number}")),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(number, 1210);
+
+        // No mirror publishes the requested version.
+        assert!(pick_manifest_for_version(&builds, "9.9.9.9", |_| Ok(
+            "https://h/p|5|0.0.0.38\n".to_owned()
+        ))
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    #[ignore = "hits the live backup mirrors"]
+    fn live_backup_manifest_for_version() {
+        let (number, contents) =
+            backup_manifest_for_version(Region::Cms, "0.0.0.39", false, None).unwrap();
+        assert_eq!(manifest_header_version(&contents), Some("0.0.0.39"));
+        eprintln!("0.0.0.39 -> mirrored build {number}");
     }
 
     #[test]

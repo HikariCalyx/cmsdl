@@ -521,6 +521,7 @@ impl GuiReporter {
 /// front (requirement 2: an invalid path shows no window and returns an error,
 /// which propagates to a non-zero exit code). Otherwise shows the window and
 /// patches on a background thread.
+#[allow(clippy::too_many_arguments)]
 pub fn run_gui_patch(
     target: &Path,
     version: &str,
@@ -533,6 +534,7 @@ pub fn run_gui_patch(
     keep_old_wz_files: bool,
     region: Region,
     maint_id: Option<u64>,
+    use_backup: bool,
 ) -> Result<()> {
     // Validate the client directory before showing anything. (Done before
     // hiding the console so an invalid-path error is still visible when run
@@ -623,7 +625,7 @@ pub fn run_gui_patch(
         let res = run_patch_flow(
             &target_buf, &version_buf, launch_after,
             allow_insecure, proxy, purge_wz_files, lrhook, close_after_finishing,
-            keep_old_wz_files, region, &window_closed_thread,
+            keep_old_wz_files, region, &window_closed_thread, use_backup,
         );
         if let Err(e) = &res {
             crate::plog!("error: {e:#}");
@@ -668,6 +670,7 @@ fn run_patch_flow(
     keep_old_wz_files: bool,
     region: Region,
     window_closed: &AtomicBool,
+    use_backup: bool,
 ) -> Result<()> {
     crate::plog!("[gui-debug] run_patch_flow entered, region={}", region);
     if region.is_tms() {
@@ -705,10 +708,10 @@ fn run_patch_flow(
 
     let outcome = if region == Region::CmsCw {
         crate::cms::with_config(crate::cms_cw::CW_CONFIG, || {
-            apply_patches(target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files)
+            apply_patches(region, target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files, use_backup)
         })?
     } else {
-        apply_patches(target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files)?
+        apply_patches(region, target, version, allow_insecure, proxy, purge_wz_files, keep_old_wz_files, use_backup)?
     };
 
     // Choose the terminal label based on whether an update was applied and
