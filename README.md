@@ -194,6 +194,8 @@ Patching never uses the mirrors unless asked to. With `--patch --use-backup` (cm
 ```
 Because the manifest is matched by version, this also repairs an explicit target (e.g. `--patch 0.0.0.39`), and `--purge-wz-files` uses the same manifest so newer files are not treated as stray. If no mirrored build publishes the target version, patching fails with that error instead of mixing versions. Without the flag the previous behavior is unchanged.
 
+When repair has to fetch the originals of a specific version, the launcher's **default build** is checked as well: if no build in the live client list publishes that version (for example a build hidden from the origin server), the build named by the launcher's initial client list is used when its manifest header carries the version.
+
 ### Upgrade path check
 Before patching, check whether the incremental patches needed to reach a version are actually smaller than downloading the full client for that version:
 ```bash

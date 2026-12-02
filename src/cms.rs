@@ -1406,6 +1406,37 @@ fn find_build_for_version_from(
     Ok(found.into_inner().unwrap())
 }
 
+/// The launcher's default (initial) client list, when it publishes `version`.
+///
+/// The live build list can be missing the build whose manifest carries
+/// `version` (for example a build hidden from the origin server), while the
+/// launcher still points at a published default build. That list is unsigned,
+/// always served, and already contains the full entry list, so it can be used
+/// directly - no signed manifest request is needed.
+fn default_client_list_for_version(
+    agent: &ureq::Agent,
+    version: &str,
+) -> Option<(u32, String)> {
+    let contents = match http_get_text(agent, config().initial_client_list_url) {
+        Ok(contents) => contents,
+        Err(e) => {
+            crate::diagln!("warning: cannot read the default client file list: {e:#}");
+            return None;
+        }
+    };
+    let number = default_build_from_client_list(&contents, version)?;
+    Some((number, contents))
+}
+
+/// Return the build number recorded in `contents` (a client file list) when its
+/// header version equals `target_version`.
+fn default_build_from_client_list(contents: &str, target_version: &str) -> Option<u32> {
+    if extract_version_from_header(contents).as_deref() != Some(target_version) {
+        return None;
+    }
+    parse_client_number_from_header(contents)
+}
+
 /// Size summary of a published full client, used by the upgrade-path check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientSize {
@@ -3095,8 +3126,10 @@ fn replace_files_from_manifest_with(
 /// `target_dir`.
 ///
 /// Searches backwards from the latest known build to locate a build whose
-/// file-list header matches `version`.  If no matching build is found the
-/// function returns an error.
+/// file-list header matches `version`. When no build in the live client list
+/// publishes that version (for example a build hidden from the origin server),
+/// the launcher's default client list is checked as well. If neither matches,
+/// the function returns an error.
 ///
 /// Returns the list of requested paths that could not be found or downloaded.
 pub(crate) fn replace_files_from_version(
@@ -3113,10 +3146,31 @@ pub(crate) fn replace_files_from_version(
 
     let challenge = get_challenge_key(&agent).context("failed to obtain challenge code")?;
     plog!("searching for build matching version {version}...");
-    let number = find_build_for_version(&agent, &challenge, version)?
-        .ok_or_else(|| anyhow!("no full client build found for version {version}"))?;
-    plog!("found build {number} for version {version}.");
-    replace_files_from_build(target_dir, rel_paths, number, &agent, &challenge)
+
+    let live = find_build_for_version(&agent, &challenge, version);
+    if let Ok(Some(number)) = &live {
+        plog!("found build {number} for version {version}.");
+        return replace_files_from_build(target_dir, rel_paths, *number, &agent, &challenge);
+    }
+
+    // Builds hidden from the live list are still published by the launcher's
+    // default client list, which carries its full manifest.
+    if let Some((number, contents)) = default_client_list_for_version(&agent, version) {
+        plog!("found version {version} in the launcher's default build {number}.");
+        return replace_files_from_manifest_with(
+            target_dir,
+            rel_paths,
+            &contents,
+            &format!("build {number}"),
+            &agent,
+            &challenge,
+        );
+    }
+
+    match live {
+        Err(e) => Err(e),
+        Ok(_) => bail!("no full client build found for version {version}"),
+    }
 }
 
 #[cfg(test)]
@@ -3172,6 +3226,55 @@ mod tests {
         );
         assert_eq!(manifest_header_version(""), None);
         assert_eq!(manifest_header_version("https://host/path|5|"), None);
+    }
+
+    #[test]
+    fn default_build_is_used_when_version_matches() {
+        // Real header format of the launcher's initial client list.
+        let contents = "https://mxdver0.jijiagames.com/v3client/build/5/8848/apppc/1256|5|0.0.0.39\n\
+                        mxd\\a.dll|100|ABC\n";
+
+        // The default build's manifest carries the version: use it.
+        assert_eq!(default_build_from_client_list(contents, "0.0.0.39"), Some(1256));
+
+        // The default build publishes a different version.
+        assert_eq!(default_build_from_client_list(contents, "0.0.0.38"), None);
+
+        // A list without a parseable build number yields nothing.
+        assert_eq!(
+            default_build_from_client_list("https://host/path|5|0.0.0.39\n", "0.0.0.39"),
+            None
+        );
+        assert_eq!(default_build_from_client_list("", "0.0.0.39"), None);
+    }
+
+    #[test]
+    #[ignore = "hits the live origin server"]
+    fn live_default_build_matches_launcher_version() {
+        let agent = crate::net::agent(false, None);
+        let contents = http_get_text(&agent, config().initial_client_list_url).unwrap();
+        let number = parse_client_number_from_header(&contents);
+        let version = extract_version_from_header(&contents).unwrap();
+        eprintln!("launcher default build: {number:?}, version: {version}");
+        let found = default_client_list_for_version(&agent, &version);
+        assert_eq!(found.map(|(number, _)| number), number);
+        assert!(default_client_list_for_version(&agent, "0.0.0.1").is_none());
+    }
+
+    #[test]
+    #[ignore = "downloads a file from the live origin server"]
+    fn live_repairs_version_published_only_by_default_build() {
+        let dir = std::env::temp_dir().join(format!("cmsdl_default_build_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths = vec!["mxd\\Data\\Skill\\AbyssExpedition\\Skill\\Skill.ini".to_string()];
+        let failed = replace_files_from_version(&dir, &paths, "0.0.0.39", false, None).unwrap();
+        assert!(failed.is_empty(), "failed: {failed:?}");
+
+        let out = dir.join("mxd/Data/Skill/AbyssExpedition/Skill/Skill.ini");
+        eprintln!("repaired {} bytes", std::fs::metadata(&out).unwrap().len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
