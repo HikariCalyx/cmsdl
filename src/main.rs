@@ -304,6 +304,11 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             println!("NxOverlay cleanup is only available on Windows.");
         }
+        Action::CheckWzVersion { path } => {
+            // Only the version number goes to stdout: the installer captures
+            // it with `nsExec::ExecToStack`.
+            println!("{}", manual::check_wz_version(&path)?);
+        }
         Action::Maintenance { maint_id } => {
             let agent = net::agent(cli.allow_insecure, proxy);
             maintenance::show_maintenance(&agent, cli.region, cli.json, cli.discord, maint_id)?

@@ -6,7 +6,7 @@
 //! provides a Content-Length header, with a sidecar `.cmsdl` resume file.
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -43,6 +43,43 @@ const ALLOWED_HOSTS: &[&str] = &[
 /// Prefix used by the secauth redirector; the real CDN URL is the value of the
 /// `url` query parameter.
 const SECAUTH_PREFIX: &str = "https://secauth.gcdn.sdo.com/?url=";
+
+/// Read the WZ version stored in a client's `Base.wz`.
+///
+/// `path` may be the client directory (which must contain
+/// `Data/Base/Base.wz`), a directory that directly contains `Base.wz`, or the
+/// `Base.wz` file itself.  Used by `cmsdl manual --check-wz-version`, which
+/// prints nothing but the version.
+pub fn check_wz_version(path: &Path) -> Result<i16> {
+    let base = resolve_base_wz(path)?;
+    let wz = crate::miniwzlib::get_wz_version(&base)
+        .map_err(|e| anyhow!("failed to read version from {}: {}", base.display(), e))?;
+    if wz.version == 0 {
+        bail!("could not determine the WZ version of '{}'", base.display());
+    }
+    Ok(wz.version)
+}
+
+/// Locate the `Base.wz` file for [`check_wz_version`].
+fn resolve_base_wz(path: &Path) -> Result<PathBuf> {
+    if path.is_file() {
+        return Ok(path.to_path_buf());
+    }
+    let candidates = [
+        path.join("Data").join("Base").join("Base.wz"),
+        path.join("Base.wz"),
+    ];
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "Base.wz not found under '{}'; pass the client directory or the Base.wz file",
+                path.display()
+            )
+        })
+}
 
 /// Entry point for `cmsdl manual --download <url> <target_dir> [--output <name>]`.
 ///
@@ -747,5 +784,46 @@ mod tests {
         assert_eq!(percent_decode("%2F%2F"), "//");
         assert_eq!(percent_decode("no_percents"), "no_percents");
         assert_eq!(percent_decode(""), "");
+    }
+
+    /// `--check-wz-version` accepts the client directory, a directory holding
+    /// `Base.wz`, or the `Base.wz` file itself.
+    #[test]
+    fn resolves_base_wz_for_version_check() {
+        let root = std::env::temp_dir().join("cmsdl_manual_basewz");
+        let _ = std::fs::remove_dir_all(&root);
+        let data_base = root.join("Data").join("Base");
+        std::fs::create_dir_all(&data_base).unwrap();
+        let base = data_base.join("Base.wz");
+        std::fs::write(&base, b"placeholder").unwrap();
+
+        assert_eq!(resolve_base_wz(&root).unwrap(), base);
+        assert_eq!(resolve_base_wz(&base).unwrap(), base);
+        assert!(resolve_base_wz(&root.join("missing")).is_err());
+
+        // A directory that directly contains Base.wz also works.
+        let flat = root.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let flat_base = flat.join("Base.wz");
+        std::fs::write(&flat_base, b"placeholder").unwrap();
+        assert_eq!(resolve_base_wz(&flat).unwrap(), flat_base);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `cmsdl manual --check-wz-version` reads the version from a real WZ file.
+    #[test]
+    fn check_wz_version_reads_the_client_version() {
+        let root = std::env::temp_dir().join("cmsdl_manual_wz_version");
+        let _ = std::fs::remove_dir_all(&root);
+        let data_base = root.join("Data").join("Base");
+        std::fs::create_dir_all(&data_base).unwrap();
+        let base = data_base.join("Base.wz");
+        crate::miniwzlib::write_synthetic_wz(&base, 283).unwrap();
+
+        assert_eq!(check_wz_version(&root).unwrap(), 283);
+        assert_eq!(check_wz_version(&base).unwrap(), 283);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

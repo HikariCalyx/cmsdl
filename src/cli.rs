@@ -8,7 +8,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 #[command(group(
     ArgGroup::new("action")
         .required(true)
-        .args(["check", "download", "get_bit_torrent", "save_manifest", "generate_manifest", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check"]),
+        .args(["check", "download", "get_bit_torrent", "save_manifest", "generate_manifest", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check", "check_wz_version"]),
 ))]
 pub struct Cli {
     /// The region to operate on (case-insensitive).
@@ -231,6 +231,16 @@ pub struct Cli {
     #[arg(long)]
     pub clear_nxoverlay: bool,
 
+    /// Print the WZ version stored in a client's `Base.wz` and exit.
+    ///
+    /// Undocumented: used by the Windows installer's manual-patch flow.  The
+    /// path may be the client directory (containing `Data/Base/Base.wz`), a
+    /// directory that directly contains `Base.wz`, or the `Base.wz` file
+    /// itself.  Only the version number is written to stdout, so callers can
+    /// capture it directly.  Only valid with the `manual` region.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub check_wz_version: Option<PathBuf>,
+
     /// Use a specific maintenance notice ID (with `--download` or
     /// `--maintenance`).  Bypasses the normal latest-maintenance search.
     #[arg(long, value_name = "ID")]
@@ -447,6 +457,8 @@ pub enum Action {
     Maintenance { maint_id: Option<u64> },
     /// Clear the NxOverlay cache directories (Windows only).
     ClearNxOverlay,
+    /// Print the WZ version of a client's `Base.wz` (undocumented helper).
+    CheckWzVersion { path: PathBuf },
     /// Apply a local `.patch` file directly (TMS format).
     PatchFile { patch_path: PathBuf, target_dir: PathBuf },
     /// Compare the total size of the incremental patch chain to a target
@@ -459,6 +471,19 @@ impl Cli {
     ///
     /// The arg group guarantees exactly one of the flags is set.
     pub fn action(&self) -> anyhow::Result<Action> {
+        // Undocumented helper for the installer's manual-patch flow.
+        if let Some(path) = &self.check_wz_version {
+            if self.region != Region::Manual {
+                anyhow::bail!(
+                    "--check-wz-version is only supported for region 'manual'; \
+                     use `cmsdl manual --check-wz-version <PATH>`"
+                );
+            }
+            return Ok(Action::CheckWzVersion {
+                path: sanitize_path(path),
+            });
+        }
+
         if self.purge_wz_files && self.download.is_none() && self.patch.is_none() {
             anyhow::bail!(
                 "--purge-wz-files requires --download or --patch"
@@ -796,6 +821,20 @@ mod tests {
             Cli::try_parse_from(["cmsdl", "manual", "--save-manifest", "productInfo.json"])
                 .unwrap();
         assert!(cli.action().is_err());
+    }
+
+    #[test]
+    fn parses_check_wz_version_for_manual() {
+        let cli =
+            Cli::try_parse_from(["cmsdl", "manual", "--check-wz-version", "C:/game"]).unwrap();
+        match cli.action().unwrap() {
+            Action::CheckWzVersion { path } => assert_eq!(path, PathBuf::from("C:/game")),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // The helper is only exposed through the `manual` region.
+        let tms = Cli::try_parse_from(["cmsdl", "tms", "--check-wz-version", "C:/game"]).unwrap();
+        assert!(tms.action().is_err());
     }
 
     #[test]

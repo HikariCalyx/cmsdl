@@ -14,9 +14,14 @@ Unicode true
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
 !include "FileFunc.nsh"
+!include "StrFunc.nsh"
+
+; String helpers used by the manual-patch flow (declared before first use).
+${StrLoc}
+${StrTrimNewLines}
 
 ; Version
-!define VERSION "6.0.3.0"
+!define VERSION "6.0.3.1"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client
@@ -78,6 +83,13 @@ Var CheckPortable
 Var GamingVPNFlag
 Var ProxyFlag
 Var PortableFlag
+; Manual patch file flow (checkbox, selected file, resulting versions).
+Var CheckManualPatch
+Var ManualPatchFlag
+Var ManualResult
+Var ManualFromVersion
+Var ManualToVersion
+Var ManualPatchFile
 ; Result of the upgrade-path check: "patch", "reinstall" or "abort".
 Var UpgradeAction
 ; Windows build detection (filled by GetWindowsBuild).
@@ -151,6 +163,15 @@ LangString STR_UPGRADE_NO_PATCH ${LANG_ENGLISH} "No patches cannot be found. Wou
 LangString STR_UPGRADE_TOO_LARGE ${LANG_ENGLISH} "Patch files required to latest version are larger than latest client, we recommend a reinstallation. Would you like to reinstall? "
 LangString STR_UPGRADE_NO_CLIENT ${LANG_ENGLISH} "No valid client data can be found. Would you like to reinstall the latest version of game? "
 LangString STR_UPGRADE_RETRY ${LANG_ENGLISH} "Unable to get latest patch info. Would you like to retry?"
+; Manual patch file flow
+LangString STR_MANUAL_PATCH_LABEL ${LANG_ENGLISH} "Use Manual Patch File"
+LangString STR_MANUAL_NO_VERSION ${LANG_ENGLISH} "The current game version cannot be read from the selected folder, so the manual patch cannot be applied."
+LangString STR_MANUAL_BAD_FILE ${LANG_ENGLISH} "The selected file is not a valid patch for this installation.$\n$\nExpected 00XXXto<version>.patch or MaplePatchXXXto<version>.patch, where XXX is the installed version and <version> is higher than it."
+LangString STR_MANUAL_APPLYING ${LANG_ENGLISH} "Applying the manual patch file..."
+LangString STR_MANUAL_PATCH_FAILED ${LANG_ENGLISH} "The manual patch may have failed (error code $0).$\n$\nWould you like to try repairing corrupted files?"
+LangString STR_MANUAL_NO_REPAIR ${LANG_ENGLISH} "A repair cannot be started because the client still needs more patch files. Please use the normal update mode."
+LangString STR_MANUAL_MINOR_PROMPT ${LANG_ENGLISH} "The manual patch has finished. Would you like to update the game executable (minor patch) to the latest version?"
+LangString STR_MANUAL_MINOR_FAILED ${LANG_ENGLISH} "The minor patch could not be applied (error code $0)."
 ; Only shown to a Simplified Chinese OS (which uses the Traditional Chinese
 ; strings below), so this English fallback should never be displayed.
 LangString STR_CN_GAMING_VPN ${LANG_ENGLISH} "You should not see this message"
@@ -199,6 +220,15 @@ LangString STR_UPGRADE_NO_PATCH ${LANG_TRADCHINESE} "未找到可用的更新檔
 LangString STR_UPGRADE_TOO_LARGE ${LANG_TRADCHINESE} "升級到最新版本所需的更新檔比最新客戶端更大，我們建議重新安裝。是否要重新安裝？"
 LangString STR_UPGRADE_NO_CLIENT ${LANG_TRADCHINESE} "未找到有效的客戶端資料。是否要重新安裝最新版本的遊戲？"
 LangString STR_UPGRADE_RETRY ${LANG_TRADCHINESE} "無法取得最新的更新檔資訊。是否要重試？"
+; Manual patch file flow
+LangString STR_MANUAL_PATCH_LABEL ${LANG_TRADCHINESE} "使用手動更新檔"
+LangString STR_MANUAL_NO_VERSION ${LANG_TRADCHINESE} "無法從所選資料夾讀取目前遊戲版本，因此無法套用手動更新檔。"
+LangString STR_MANUAL_BAD_FILE ${LANG_TRADCHINESE} "所選檔案不是此安裝可用的更新檔。$\n$\n檔名必須為 00XXXto<版本>.patch 或 MaplePatchXXXto<版本>.patch，其中 XXX 為目前已安裝的版本，且 <版本> 必須高於它。"
+LangString STR_MANUAL_APPLYING ${LANG_TRADCHINESE} "正在套用手動更新檔..."
+LangString STR_MANUAL_PATCH_FAILED ${LANG_TRADCHINESE} "手動更新檔可能套用失敗（錯誤代碼：$0）。$\n$\n是否要嘗試修復損毀的檔案？"
+LangString STR_MANUAL_NO_REPAIR ${LANG_TRADCHINESE} "用戶端仍需更多更新檔，無法開始修復。請使用一般更新模式。"
+LangString STR_MANUAL_MINOR_PROMPT ${LANG_TRADCHINESE} "手動更新檔已套用完成。是否要將遊戲主程式（minor patch）更新到最新版本？"
+LangString STR_MANUAL_MINOR_FAILED ${LANG_TRADCHINESE} "無法套用 minor patch（錯誤代碼：$0）。"
 LangString STR_CN_GAMING_VPN ${LANG_TRADCHINESE} "您可能是中國大陸的玩家，因此我們已為您自動勾選「遊戲 VPN / 加速器模式」。$\n若您不使用遊戲加速器，可以自行取消勾選。"
 
 ; ============================================================================
@@ -404,13 +434,13 @@ Function ModeSelectPage
   Pop $Dialog
   StrCmp $Dialog "error" modeDone
 
-  ${NSD_CreateRadioButton} 10u 4u 185u 12u "$(STR_MODE_INSTALL)"
+  ${NSD_CreateRadioButton} 10u 2u 185u 12u "$(STR_MODE_INSTALL)"
   Pop $RadioInstall
   ${NSD_OnClick} $RadioInstall OnModeRadioChange
 
   ; Download variant selector (only meaningful for Install mode): the default
   ; TMS build or the next (QA) build. Disabled for all other operation modes.
-  ${NSD_CreateDropList} 200u 4u 85u 40u ""
+  ${NSD_CreateDropList} 200u 2u 85u 40u ""
   Pop $ComboDownloadVariant
   ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_DEFAULT)"
   ${NSD_CB_AddString} $ComboDownloadVariant "$(STR_DOWNLOAD_VARIANT_NEXT)"
@@ -421,25 +451,25 @@ Function ModeSelectPage
     SendMessage $ComboDownloadVariant ${CB_SETCURSEL} 0 0
   ${EndIf}
 
-  ${NSD_CreateRadioButton} 10u 20u 95% 12u "$(STR_MODE_UPDATE)"
+  ${NSD_CreateRadioButton} 10u 16u 95% 12u "$(STR_MODE_UPDATE)"
   Pop $RadioUpdate
   ${NSD_OnClick} $RadioUpdate OnModeRadioChange
-  ${NSD_CreateRadioButton} 10u 36u 95% 12u "$(STR_MODE_UPDATE_CMSDL)"
+  ${NSD_CreateRadioButton} 10u 30u 95% 12u "$(STR_MODE_UPDATE_CMSDL)"
   Pop $RadioUpdateCMSDL
   ${NSD_OnClick} $RadioUpdateCMSDL OnModeRadioChange
-  ${NSD_CreateRadioButton} 10u 52u 95% 12u "$(STR_MODE_MSVC)"
+  ${NSD_CreateRadioButton} 10u 44u 95% 12u "$(STR_MODE_MSVC)"
   Pop $RadioMSVC
   ${NSD_OnClick} $RadioMSVC OnModeRadioChange
   ; Network reset for "unable to login to server" errors. Calls
   ; reset_network.ps1, which needs Administrator rights (UAC prompt).
-  ${NSD_CreateRadioButton} 10u 68u 95% 12u "$(STR_MODE_FIX_LOGIN)"
+  ${NSD_CreateRadioButton} 10u 58u 95% 12u "$(STR_MODE_FIX_LOGIN)"
   Pop $RadioFixLogin
   ${NSD_OnClick} $RadioFixLogin OnModeRadioChange
 
   ; Console-mode opt-in checkbox (always available). When checked, the created
   ; shortcut and the post-install launch pass --no-gui so the patcher runs in
   ; the console instead of the graphical window.
-  ${NSD_CreateCheckbox} 10u 84u 95% 12u "$(STR_USE_CONSOLE_TYPE)"
+  ${NSD_CreateCheckbox} 10u 74u 95% 12u "$(STR_USE_CONSOLE_TYPE)"
   Pop $CheckConsole
   ; Restore previous state if the user went back.
   StrCmp $NoGuiFlag " --no-gui" 0 +2
@@ -447,24 +477,32 @@ Function ModeSelectPage
 
   ; Gaming VPN Mode checkbox. When checked, cmsdl is extracted to $TEMP
   ; as MapleStory.exe so gaming VPN software can detect and route it.
-  ${NSD_CreateCheckbox} 10u 98u 95% 12u "$(STR_GAMING_VPN_MODE)"
+  ${NSD_CreateCheckbox} 10u 87u 95% 12u "$(STR_GAMING_VPN_MODE)"
   Pop $CheckGamingVPN
   StrCmp $GamingVPNFlag "1" 0 +2
     ${NSD_Check} $CheckGamingVPN
 
   ; System Proxy Mode checkbox. When checked, --proxy is added to the
   ; command line so cmsdl uses the configured system proxy.
-  ${NSD_CreateCheckbox} 10u 112u 95% 12u "$(STR_SYSTEM_PROXY_MODE)"
+  ${NSD_CreateCheckbox} 10u 100u 95% 12u "$(STR_SYSTEM_PROXY_MODE)"
   Pop $CheckSystemProxy
   StrCmp $ProxyFlag " --proxy" 0 +2
     ${NSD_Check} $CheckSystemProxy
 
   ; Portable Mode checkbox. When checked, no uninstaller or registry entries
   ; are created - the game directory can be moved or deleted freely.
-  ${NSD_CreateCheckbox} 10u 126u 95% 12u "$(STR_PORTABLE_MODE)"
+  ${NSD_CreateCheckbox} 10u 113u 95% 12u "$(STR_PORTABLE_MODE)"
   Pop $CheckPortable
   StrCmp $PortableFlag "1" 0 +2
     ${NSD_Check} $CheckPortable
+
+  ; Manual patch file checkbox. When checked (install/update modes only), the
+  ; installer reads the installed WZ version, asks for a matching .patch file
+  ; and applies it instead of downloading the update.
+  ${NSD_CreateCheckbox} 10u 126u 95% 12u "$(STR_MANUAL_PATCH_LABEL)"
+  Pop $CheckManualPatch
+  StrCmp $ManualPatchFlag "1" 0 +2
+    ${NSD_Check} $CheckManualPatch
 
   ; Restore previous selection
   StrCmp $InstallMode "2" selUpdate
@@ -486,7 +524,7 @@ Function ModeSelectPage
     ${NSD_Check} $RadioFixLogin
 
   modeShow:
-  Call UpdateDownloadVariantUI
+  Call UpdateModeDependentUI
   nsDialogs::Show
   modeDone:
 FunctionEnd
@@ -551,16 +589,40 @@ Function ModeSelectPageLeave
     ${Else}
       StrCpy $PortableFlag ""
     ${EndIf}
+
+    ; Manual patch file checkbox
+    ${NSD_GetState} $CheckManualPatch $0
+    ${If} $0 == 1
+      StrCpy $ManualPatchFlag "1"
+    ${Else}
+      StrCpy $ManualPatchFlag ""
+    ${EndIf}
 FunctionEnd
 
-; Enable/disable the download variant combo box. It only applies to Install
-; mode, so it is disabled while any other operation mode is selected.
-Function UpdateDownloadVariantUI
+; Enable/disable the controls that only apply to some operation modes. The
+; download variant only applies to Install mode; the manual patch file applies
+; to both Install and Update modes.
+Function UpdateModeDependentUI
   ${NSD_GetState} $RadioInstall $0
   ${If} $0 == 1
     System::Call "user32::EnableWindow(p $ComboDownloadVariant, i 1)"
   ${Else}
     System::Call "user32::EnableWindow(p $ComboDownloadVariant, i 0)"
+  ${EndIf}
+  ${If} $0 == 1
+    StrCpy $1 "1"
+  ${Else}
+    ${NSD_GetState} $RadioUpdate $0
+    ${If} $0 == 1
+      StrCpy $1 "1"
+    ${Else}
+      StrCpy $1 "0"
+    ${EndIf}
+  ${EndIf}
+  ${If} $1 == 1
+    System::Call "user32::EnableWindow(p $CheckManualPatch, i 1)"
+  ${Else}
+    System::Call "user32::EnableWindow(p $CheckManualPatch, i 0)"
   ${EndIf}
 FunctionEnd
 
@@ -568,7 +630,7 @@ FunctionEnd
 ; before the callback runs; pop it before calling the shared updater.
 Function OnModeRadioChange
   Pop $0
-  Call UpdateDownloadVariantUI
+  Call UpdateModeDependentUI
 FunctionEnd
 
 ; Combo box change callback (the control handle is pushed onto the stack).
@@ -791,6 +853,192 @@ Function ReinstallVariant
 FunctionEnd
 
 ; ============================================================================
+; Manual patch file flow
+; ============================================================================
+
+; Check a selected manual patch file name against the installed version.
+;   In:  $0 = file name without directory, $1 = current WZ version (e.g. 283)
+;   Out: $2 = target version digits (e.g. 284), or "" when the name is not a
+;        patch for this client. Accepted names are 00283to<digits>.patch and
+;        MaplePatch283to<digits>.patch, with <digits> higher than 283.
+Function ValidateManualPatchName
+  StrCpy $2 ""
+
+  ; Pad the current version to the 5-digit CDN form (283 -> 00283).
+  StrCpy $3 "$1"
+  StrLen $4 "$3"
+  ${If} $4 < 5
+    StrCpy $5 "00000"
+    IntOp $6 5 - $4
+    StrCpy $5 $5 $6
+    StrCpy $3 "$5$3"
+  ${EndIf}
+
+  ; 00283to<digits>.patch
+  StrLen $4 "$3"
+  IntOp $5 $4 + 2
+  StrCpy $6 "$0" $5
+  StrCmp $6 "$3to" vmpnStrip vmpnMaple
+
+  ; MaplePatch283to<digits>.patch
+  vmpnMaple:
+  StrLen $4 "$1"
+  IntOp $5 $4 + 12
+  StrCpy $6 "$0" $5
+  StrCmp $6 "MaplePatch$1to" vmpnStrip vmpnDone
+
+  vmpnStrip:
+  StrCpy $0 "$0" 1024 $5     ; drop the version prefix
+  StrCpy $6 "$0" 6 -6        ; last six characters
+  StrCmp $6 ".patch" 0 vmpnDone
+  StrCpy $0 "$0" -6          ; drop the ".patch" suffix
+  StrCmp $0 "" vmpnDone
+  ; Strip leading zeros: the CDN form is 00284, and IntOp would read that as
+  ; an (invalid) octal number.
+  vmpnZeros:
+  StrCpy $6 "$0" 1
+  ${If} $6 == "0"
+    StrLen $6 "$0"
+    ${If} $6 > 1
+      StrCpy $0 "$0" 1024 1
+      Goto vmpnZeros
+    ${EndIf}
+  ${EndIf}
+  IntOp $6 "$0" + 0          ; non-numeric text parses as 0
+  IntOp $7 "$1" + 0
+  IntCmp $6 $7 vmpnDone vmpnDone vmpnOk
+  vmpnOk:
+  StrCpy $2 "$0"
+  vmpnDone:
+FunctionEnd
+
+; Re-read the installed WZ version into $ManualFromVersion ("" on failure).
+Function CheckInstalledWzVersion
+  StrCpy $ManualFromVersion ""
+  nsExec::ExecToStack '"$INSTDIR\cmsdl.exe" manual --check-wz-version "$INSTDIR"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 ciwvDone
+  ${StrTrimNewLines} $ManualFromVersion $1
+  ciwvDone:
+FunctionEnd
+
+; Ask for a manual patch file, apply it (progress is streamed into the details
+; pane) and then offer the latest minor patch, or a checksum repair when the
+; patch failed. Sets $ManualResult to "ok" or "abort"; the caller aborts the
+; installation on the latter.
+Function ManualPatchFlow
+  StrCpy $ManualResult "abort"
+  StrCpy $ManualPatchFile ""
+
+  ; 1. Installed WZ version.
+  nsExec::ExecToStack '"$INSTDIR\cmsdl.exe" manual --check-wz-version "$INSTDIR"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 mpfNoVersion
+  ${StrTrimNewLines} $ManualFromVersion $1
+  StrCmp $ManualFromVersion "" mpfNoVersion
+  DetailPrint "Installed WZ version: $ManualFromVersion"
+
+  ; 2. Let the user pick the patch file; cancelling aborts the installation.
+  mpfSelect:
+  nsDialogs::SelectFileDialog open "$INSTDIR" "Patch files (*.patch)|*.patch|All files (*.*)|*.*"
+  Pop $ManualPatchFile
+  StrCmp $ManualPatchFile "" mpfCancelled
+  ${GetFileName} "$ManualPatchFile" $0
+  Call ValidateManualPatchName
+  StrCpy $ManualToVersion "$2"
+  StrCmp $ManualToVersion "" mpfBadName
+  DetailPrint "Manual patch: $ManualPatchFile (V$ManualFromVersion -> V$ManualToVersion)"
+  Goto mpfApply
+
+  mpfBadName:
+  MessageBox MB_ICONEXCLAMATION "$(STR_MANUAL_BAD_FILE)" /SD IDOK
+  Goto mpfSelect
+
+  mpfNoVersion:
+  MessageBox MB_ICONSTOP "$(STR_MANUAL_NO_VERSION)" /SD IDOK
+  Goto mpfAbort
+
+  mpfCancelled:
+  Goto mpfAbort
+
+  ; 3. Apply the patch file.
+  mpfApply:
+  DetailPrint "$(STR_MANUAL_APPLYING)"
+  StrCmp $GamingVPNFlag "1" 0 mpfApplyDirect
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files$ProxyFlag'
+    Goto mpfApplyDone
+  mpfApplyDirect:
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch-file "$ManualPatchFile" "$INSTDIR" --purge-wz-files$ProxyFlag'
+  mpfApplyDone:
+  Pop $0
+  StrCmp $0 "0" mpfApplied
+
+  ; 3b. Failure: offer a checksum repair when no major patch is outstanding.
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(STR_MANUAL_PATCH_FAILED)" /SD IDNO IDYES mpfRepair
+  Goto mpfAbort
+
+  mpfRepair:
+  Call CheckInstalledWzVersion
+  StrCmp $ManualFromVersion "" mpfAbort
+  nsExec::ExecToStack '"$INSTDIR\cmsdl.exe" tms --upgrade-path-check latest "$INSTDIR"$ProxyFlag'
+  Pop $0
+  Pop $1
+  ${StrLoc} $2 "$1" "patches needed:  0 (" ">"
+  StrCmp $2 "" mpfRepairNotPossible
+  DetailPrint "$(STR_DOWNLOADING)"
+  StrCmp $GamingVPNFlag "1" 0 mpfRepairDirect
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --download "$INSTDIR" --allow-insecure --no-gui$ProxyFlag'
+    Goto mpfRepairDone
+  mpfRepairDirect:
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --download "$INSTDIR" --no-gui$ProxyFlag'
+  mpfRepairDone:
+  Pop $0
+  StrCmp $0 "0" mpfOk
+    MessageBox MB_ICONSTOP "$(STR_DOWNLOAD_FAILED)" /SD IDOK
+    Goto mpfAbort
+
+  mpfRepairNotPossible:
+  MessageBox MB_ICONSTOP "$(STR_MANUAL_NO_REPAIR)" /SD IDOK
+  Goto mpfAbort
+
+  ; 4. Success: offer the latest minor patch (ExePatch.dat).
+  mpfApplied:
+  MessageBox MB_YESNO|MB_ICONQUESTION "$(STR_MANUAL_MINOR_PROMPT)" /SD IDNO IDYES mpfMinor
+  Goto mpfOk
+
+  mpfMinor:
+  Call CheckInstalledWzVersion
+  StrCmp $ManualFromVersion "" mpfOk
+  nsExec::ExecToStack '"$INSTDIR\cmsdl.exe" tms --upgrade-path-check $ManualFromVersion "$INSTDIR"$ProxyFlag'
+  Pop $0
+  Pop $1
+  ${StrLoc} $2 "$1" "patches needed:  0 (" ">"
+  StrCmp $2 "" mpfMinorSkip
+  DetailPrint "$(STR_PATCHING)"
+  StrCmp $GamingVPNFlag "1" 0 mpfMinorDirect
+    nsExec::ExecToLog '"$TEMP\MapleStory.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui$ProxyFlag'
+    Goto mpfMinorDone
+  mpfMinorDirect:
+    nsExec::ExecToLog '"$INSTDIR\cmsdl.exe" tms --patch "$ManualFromVersion" "$INSTDIR" --no-gui$ProxyFlag'
+  mpfMinorDone:
+  Pop $0
+  StrCmp $0 "0" mpfOk
+    MessageBox MB_ICONSTOP "$(STR_MANUAL_MINOR_FAILED)" /SD IDOK
+  Goto mpfOk
+
+  mpfMinorSkip:
+  DetailPrint "The client still needs further patch files; use the update mode to continue."
+
+  mpfAbort:
+  Return
+
+  mpfOk:
+  StrCpy $ManualResult "ok"
+FunctionEnd
+
+; ============================================================================
 ; Installer Section
 ; ============================================================================
 
@@ -856,6 +1104,16 @@ Section "Install"
       MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(STR_METERED_WARNING)" IDYES +2
       Abort
 
+    ; Manual patch file mode: apply the user-supplied patch instead of
+    ; downloading the full client.
+    StrCmp $ManualPatchFlag "1" 0 manualInstallSkip
+      Call ManualPatchFlow
+      StrCmp $ManualResult "ok" manualInstallOk
+        Abort
+      manualInstallOk:
+      Goto makeShortcuts
+    manualInstallSkip:
+
     ; Execute download command. ExecWait gives cmsdl.exe a real console
     ; window where its indicatif progress bars can render.
     DetailPrint "$(STR_DOWNLOADING)"
@@ -894,6 +1152,16 @@ Section "Install"
     StrCmp $0 "1" 0 +3
       MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(STR_METERED_WARNING)" IDYES +2
       Abort
+
+    ; Manual patch file mode: apply the user-supplied patch and skip the
+    ; normal upgrade-path handling.
+    StrCmp $ManualPatchFlag "1" 0 updNormal
+      Call ManualPatchFlow
+      StrCmp $ManualResult "ok" updManualOk
+        Abort
+      updManualOk:
+      Goto sectionDone
+    updNormal:
 
     ; Execute patch command. In GUI mode the upgrade path is checked first so
     ; an un-patchable or oversized update can offer a full reinstallation.

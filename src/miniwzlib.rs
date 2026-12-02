@@ -370,6 +370,65 @@ fn compute_enc_version(hash: u32) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
+// Test fixtures
+// ---------------------------------------------------------------------------
+
+/// Encode an offset the way MapleStory expects, so a synthetic directory
+/// decodes back to `target` under `version_hash`.
+#[cfg(test)]
+fn encode_offset(offset_pos: u32, data_start: u32, version_hash: u32, target: u32) -> u32 {
+    let mut scrambled = (offset_pos.wrapping_sub(data_start)) ^ 0xFFFF_FFFF;
+    scrambled = scrambled.wrapping_mul(version_hash);
+    scrambled = scrambled.wrapping_sub(WZ_OFFSET_CONSTANT);
+    scrambled = scrambled.rotate_left(scrambled & 0x1F);
+    let xored = target.wrapping_sub(data_start.wrapping_mul(2));
+    scrambled ^ xored
+}
+
+/// Build a minimal PKG1 file with a one-entry root directory whose offset only
+/// decodes into range under the correct version's hash.
+#[cfg(test)]
+fn synthetic_wz_bytes(version: i16) -> Vec<u8> {
+    let hash = compute_version_hash(version);
+    let encver = compute_enc_version(hash) as u16;
+
+    let data_start: u32 = 60;
+
+    let mut buf = vec![0u8; 16];
+    buf[0..4].copy_from_slice(PKG1_MAGIC); // signature
+    buf[4..12].copy_from_slice(&0u64.to_le_bytes()); // file_size (ignored)
+    buf[12..16].copy_from_slice(&data_start.to_le_bytes()); // data_start
+
+    // Padding/copyright up to data_start.
+    buf.resize(data_start as usize, 0);
+
+    buf.extend_from_slice(&encver.to_le_bytes()); // encver at data_start
+    buf.push(0x01); // directory entry count = 1 (compressed int)
+    buf.push(4); // entry type = image
+    buf.push(0x00); // empty name (WZ string, length 0)
+    buf.push(0x0A); // size (compressed int)
+    buf.push(0x00); // checksum (compressed int)
+
+    // The 4-byte offset field starts here.
+    let offset_pos = buf.len() as u32;
+    let encoded = encode_offset(offset_pos, data_start, hash, 500);
+    buf.extend_from_slice(&encoded.to_le_bytes());
+    buf
+}
+
+/// Write a minimal PKG1 WZ file that reports `version` to `path`.
+///
+/// Used by tests that need a real on-disk `Base.wz` (e.g. the
+/// `manual --check-wz-version` helper).
+#[cfg(test)]
+pub(crate) fn write_synthetic_wz(path: &Path, version: i16) -> std::io::Result<()> {
+    const FILE_LEN: u64 = 100_000;
+    let mut data = synthetic_wz_bytes(version);
+    data.resize(FILE_LEN as usize, 0);
+    std::fs::write(path, data)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -400,49 +459,12 @@ mod tests {
         }
     }
 
-    /// Encode an offset the way MapleStory expects, so a synthetic directory
-    /// decodes back to `target` under `version_hash`.
-    fn encode_offset(offset_pos: u32, data_start: u32, version_hash: u32, target: u32) -> u32 {
-        let mut scrambled = (offset_pos.wrapping_sub(data_start)) ^ 0xFFFF_FFFF;
-        scrambled = scrambled.wrapping_mul(version_hash);
-        scrambled = scrambled.wrapping_sub(WZ_OFFSET_CONSTANT);
-        scrambled = scrambled.rotate_left(scrambled & 0x1F);
-        let xored = target.wrapping_sub(data_start.wrapping_mul(2));
-        scrambled ^ xored
-    }
-
     #[test]
     fn from_bytes_reads_a_synthetic_header() {
-        // Build a minimal PKG1 file with a one-entry root directory whose
-        // offset only decodes into range under the correct version's hash.
         let version: i16 = 280;
-        let hash = compute_version_hash(version);
-        let encver = compute_enc_version(hash) as u16;
+        let buf = synthetic_wz_bytes(version);
 
-        let data_start: u32 = 60;
-        let file_len: u64 = 100_000;
-
-        let mut buf = vec![0u8; 16];
-        buf[0..4].copy_from_slice(PKG1_MAGIC); // signature
-        buf[4..12].copy_from_slice(&0u64.to_le_bytes()); // file_size (ignored)
-        buf[12..16].copy_from_slice(&data_start.to_le_bytes()); // data_start
-
-        // Padding/copyright up to data_start.
-        buf.resize(data_start as usize, 0);
-
-        buf.extend_from_slice(&encver.to_le_bytes()); // encver at data_start
-        buf.push(0x01); // directory entry count = 1 (compressed int)
-        buf.push(4); // entry type = image
-        buf.push(0x00); // empty name (WZ string, length 0)
-        buf.push(0x0A); // size (compressed int)
-        buf.push(0x00); // checksum (compressed int)
-
-        // The 4-byte offset field starts here.
-        let offset_pos = buf.len() as u32;
-        let encoded = encode_offset(offset_pos, data_start, hash, 500);
-        buf.extend_from_slice(&encoded.to_le_bytes());
-
-        let v = get_wz_version_from_bytes(&buf, file_len).expect("should parse");
+        let v = get_wz_version_from_bytes(&buf, 100_000).expect("should parse");
         assert_eq!(v.version, version);
     }
 
