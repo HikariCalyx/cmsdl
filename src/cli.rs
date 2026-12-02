@@ -19,6 +19,11 @@ pub struct Cli {
     ///
     /// With `--use-backup`, checks the mirrored manifests instead and reports
     /// the newest mirrored build (see `--use-backup`).
+    ///
+    /// Without `--use-backup`, if `--build` names a build that the origin
+    /// server no longer serves (for example a hidden build), the check falls
+    /// back to the backup mirrors automatically and marks the result
+    /// `(backup)`.
     #[arg(long)]
     pub check: bool,
 

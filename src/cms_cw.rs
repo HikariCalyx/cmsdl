@@ -61,13 +61,6 @@ pub(crate) const CW_CONFIG: crate::cms::CmsConfig = crate::cms::CmsConfig {
 
 use crate::filter::FileFilter;
 
-/// Download and parse the client file list summary (CW endpoints).
-pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<crate::cms::ClientFileList> {
-    crate::cms::with_config(CW_CONFIG, || {
-        crate::cms::get_client_file_list_info(allow_insecure, proxy, build)
-    })
-}
-
 /// Download and parse the full client file list (CW endpoints).
 pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<crate::cms::BuildSelection>) -> anyhow::Result<(crate::cms::ClientFileList, Vec<(String, u64)>)> {
     crate::cms::with_config(CW_CONFIG, || {
@@ -136,6 +129,28 @@ mod manifest_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Parse a raw CW client file list and resolve its display version view.
+pub fn parse_client_file_list_with_view(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    contents: &str,
+) -> anyhow::Result<(crate::cms::ClientFileList, Vec<(String, u64)>)> {
+    crate::cms::with_config(CW_CONFIG, || {
+        crate::cms::parse_client_file_list_with_view(allow_insecure, proxy, contents)
+    })
+}
+
+/// Resolve display version views for several CW client file lists.
+pub fn resolve_version_views(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    manifests: &[String],
+) -> Vec<Option<String>> {
+    crate::cms::with_config(CW_CONFIG, || {
+        crate::cms::resolve_version_views(allow_insecure, proxy, manifests)
+    })
 }
 
 /// List builds from `since` upward (CW endpoints).

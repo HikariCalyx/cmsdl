@@ -107,115 +107,8 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
     }
 
     match region {
-        Region::Cms => {
-            if json {
-                match cms::get_client_file_list_info(allow_insecure, proxy, build) {
-                    Ok(info) => {
-                        let output = serde_json::json!({
-                            "region": "cms",
-                            "build": info.build_number,
-                            "version": info.version,
-                            "version_view": info.local_version_view,
-                            "files": info.file_count,
-                            "total_size": info.total_size,
-                        });
-                        println!("{output}");
-                    }
-                    Err(_) => println!("{{}}"),
-                }
-            } else if verbose || filter.is_some() {
-                if build.is_none() {
-                    println!("scanning for the latest build version...");
-                }
-                let (info, entries) = cms::get_client_file_list_full(allow_insecure, proxy, build)?;
-                let (show_count, show_size) = filtered_totals(&entries, filter, info.file_count, info.total_size);
-                println!("  build:      {}", info.build_number);
-                println!("  version:    {}", info.version);
-                if let Some(ref view) = info.local_version_view {
-                    println!("  view:       {view}");
-                }
-                println!("  files:      {show_count}");
-                println!(
-                    "  total size: {:.2} GB ({} bytes)",
-                    show_size as f64 / 1_073_741_824.0,
-                    with_thousands_separator(show_size)
-                );
-                if verbose {
-                    println!();
-                    print_matching_files(&entries, filter);
-                }
-            } else {
-                if build.is_none() {
-                    println!("scanning for the latest build version...");
-                }
-                let info = cms::get_client_file_list_info(allow_insecure, proxy, build)?;
-                println!("  build:      {}", info.build_number);
-                println!("  version:    {}", info.version);
-                if let Some(ref view) = info.local_version_view {
-                    println!("  view:       {view}");
-                }
-                println!("  files:      {}", info.file_count);
-                println!(
-                    "  total size: {:.2} GB ({} bytes)",
-                    info.total_size as f64 / 1_073_741_824.0,
-                    with_thousands_separator(info.total_size)
-                );
-            }
-        }
-        Region::CmsCw => {
-            if json {
-                match cms_cw::get_client_file_list_info(allow_insecure, proxy, build) {
-                    Ok(info) => {
-                        let output = serde_json::json!({
-                            "region": "cms_cw",
-                            "build": info.build_number,
-                            "version": info.version,
-                            "version_view": info.local_version_view,
-                            "files": info.file_count,
-                            "total_size": info.total_size,
-                        });
-                        println!("{output}");
-                    }
-                    Err(_) => println!("{{}}"),
-                }
-            } else if verbose || filter.is_some() {
-                if build.is_none() {
-                    println!("scanning for the latest build version...");
-                }
-                let (info, entries) = cms_cw::get_client_file_list_full(allow_insecure, proxy, build)?;
-                let (show_count, show_size) = filtered_totals(&entries, filter, info.file_count, info.total_size);
-                println!("  build:      {}", info.build_number);
-                println!("  version:    {}", info.version);
-                if let Some(ref view) = info.local_version_view {
-                    println!("  view:       {view}");
-                }
-                println!("  files:      {show_count}");
-                println!(
-                    "  total size: {:.2} GB ({} bytes)",
-                    show_size as f64 / 1_073_741_824.0,
-                    with_thousands_separator(show_size)
-                );
-                if verbose {
-                    println!();
-                    print_matching_files(&entries, filter);
-                }
-            } else {
-                if build.is_none() {
-                    println!("scanning for the latest build version...");
-                }
-                let info = cms_cw::get_client_file_list_info(allow_insecure, proxy, build)?;
-                println!("  build:      {}", info.build_number);
-                println!("  version:    {}", info.version);
-                if let Some(ref view) = info.local_version_view {
-                    println!("  view:       {view}");
-                }
-                println!("  files:      {}", info.file_count);
-                println!(
-                    "  total size: {:.2} GB ({} bytes)",
-                    info.total_size as f64 / 1_073_741_824.0,
-                    with_thousands_separator(info.total_size)
-                );
-            }
+        Region::Cms | Region::CmsCw => {
+            check_cms(region, filter, verbose, json, allow_insecure, proxy, build)?
         }
         region @ (Region::Tms | Region::TmsQa) => {
             let qa = region.is_tms_qa();
@@ -268,6 +161,143 @@ pub fn check(region: Region, filter: Option<&FileFilter>, verbose: bool, json: b
     Ok(())
 }
 
+/// Check a CMS/CMS CW build, falling back to the backup mirrors when the origin
+/// server cannot serve it (e.g. a build that has been hidden).
+///
+/// The build line is marked `(backup)` when the manifest came from a mirror.
+#[allow(clippy::too_many_arguments)]
+fn check_cms(
+    region: Region,
+    filter: Option<&FileFilter>,
+    verbose: bool,
+    json: bool,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<cms::BuildSelection>,
+) -> Result<()> {
+    if json {
+        match fetch_cms_index(region, allow_insecure, proxy, build) {
+            Ok(index) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "region": region.code(),
+                        "build": index.info.build_number,
+                        "version": index.info.version,
+                        "version_view": index.info.local_version_view,
+                        "files": index.info.file_count,
+                        "total_size": index.info.total_size,
+                    })
+                );
+            }
+            Err(_) => println!("{{}}"),
+        }
+        return Ok(());
+    }
+
+    if build.is_none() {
+        println!("scanning for the latest build version...");
+    }
+
+    let index = fetch_cms_index(region, allow_insecure, proxy, build)?;
+    let info = &index.info;
+    let (show_count, show_size) = if verbose || filter.is_some() {
+        filtered_totals(&index.entries, filter, info.file_count, info.total_size)
+    } else {
+        (info.file_count, info.total_size)
+    };
+    let source = if index.from_backup { " (backup)" } else { "" };
+
+    println!("  build:      {}{source}", info.build_number);
+    println!("  version:    {}", info.version);
+    if let Some(ref view) = info.local_version_view {
+        println!("  view:       {view}");
+    }
+    println!("  files:      {show_count}");
+    println!(
+        "  total size: {:.2} GB ({} bytes)",
+        show_size as f64 / 1_073_741_824.0,
+        with_thousands_separator(show_size)
+    );
+    if verbose {
+        println!();
+        print_matching_files(&index.entries, filter);
+    }
+
+    Ok(())
+}
+
+/// A CMS/CMS CW client index plus where it came from.
+struct CmsIndex {
+    info: cms::ClientFileList,
+    entries: Vec<(String, u64)>,
+    /// `true` when the manifest was read from the backup mirrors.
+    from_backup: bool,
+}
+
+/// Fetch a CMS/CMS CW client index from the origin server, falling back to the
+/// backup mirrors when the origin request fails.
+fn fetch_cms_index(
+    region: Region,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    build: Option<cms::BuildSelection>,
+) -> Result<CmsIndex> {
+    let origin = match region {
+        Region::Cms => cms::get_client_file_list_full(allow_insecure, proxy, build),
+        Region::CmsCw => cms_cw::get_client_file_list_full(allow_insecure, proxy, build),
+        _ => bail!("CMS check fallback is only used for 'cms' and 'cms_cw'"),
+    };
+
+    let origin_err = match origin {
+        Ok((info, entries)) => {
+            return Ok(CmsIndex {
+                info,
+                entries,
+                from_backup: false,
+            })
+        }
+        Err(e) => e,
+    };
+
+    let number = match build {
+        Some(cms::BuildSelection::Specific(number)) => number,
+        _ => crate::backup::latest_build(region, allow_insecure, proxy)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the origin server could not provide this build ({origin_err:#}) and no \
+                 builds are mirrored for region '{region}'"
+            )
+        })?,
+    };
+
+    eprintln!(
+        "warning: origin server check failed ({origin_err:#}); \
+         falling back to the backup mirror for build {number}."
+    );
+
+    let contents = crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)
+        .with_context(|| {
+            format!(
+                "the origin server could not provide this build ({origin_err:#}) and the \
+                 backup mirror could not provide build {number}"
+            )
+        })?;
+    let (mut info, entries) = match region {
+        Region::Cms => cms::parse_client_file_list_with_view(allow_insecure, proxy, &contents)?,
+        Region::CmsCw => {
+            cms_cw::parse_client_file_list_with_view(allow_insecure, proxy, &contents)?
+        }
+        _ => bail!("CMS check fallback is only used for 'cms' and 'cms_cw'"),
+    };
+    info.build_number = number;
+
+    Ok(CmsIndex {
+        info,
+        entries,
+        from_backup: true,
+    })
+}
+
 /// Check the backup manifest mirror (`--check --use-backup`).
 ///
 /// Without `--build-since`, reports the newest mirrored build (or the one
@@ -305,22 +335,37 @@ fn check_backup(
             return Ok(());
         }
 
-        let mut rows: Vec<(u32, String, u64)> = Vec::with_capacity(builds.len());
+        let mut builds_meta: Vec<(u32, String, u64)> = Vec::with_capacity(builds.len());
+        let mut manifests: Vec<String> = Vec::with_capacity(builds.len());
         for number in builds {
             let contents =
                 crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)?;
             let (info, _) = cms::parse_client_file_list_with_paths(&contents)?;
-            rows.push((number, info.version, info.total_size));
+            builds_meta.push((number, info.version, info.total_size));
+            manifests.push(contents);
         }
+
+        // Resolve all display views with a single challenge-key request.
+        let views = if region == Region::Cms {
+            cms::resolve_version_views(allow_insecure, proxy, &manifests)
+        } else {
+            cms_cw::resolve_version_views(allow_insecure, proxy, &manifests)
+        };
+
+        let rows: Vec<(u32, String, Option<String>, u64)> = builds_meta
+            .into_iter()
+            .zip(views)
+            .map(|((number, version, size), view)| (number, version, view, size))
+            .collect();
 
         if json {
             let list: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(number, version, size)| {
+                .map(|(number, version, view, size)| {
                     serde_json::json!({
                         "build": number,
                         "version": version,
-                        "version_view": serde_json::Value::Null,
+                        "version_view": view,
                         "total_size": size,
                         "last_modified": serde_json::Value::Null,
                     })
@@ -329,13 +374,14 @@ fn check_backup(
             println!("{}", serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
         } else {
             println!();
-            println!("{:<8}  {:<12}  {:<12}", "BUILD", "VERSION", "SIZE");
-            println!("{:<8}  {:<12}  {:<12}", "-----", "-------", "----");
-            for (number, version, size) in &rows {
+            println!("{:<8}  {:<12}  {:<8}  {:<12}", "BUILD", "VERSION", "VIEW", "SIZE");
+            println!("{:<8}  {:<12}  {:<8}  {:<12}", "-----", "-------", "----", "----");
+            for (number, version, view, size) in &rows {
                 println!(
-                    "{:<8}  {:<12}  {:<12}",
+                    "{:<8}  {:<12}  {:<8}  {:<12}",
                     number,
                     version,
+                    view.as_deref().unwrap_or("-"),
                     human_readable_size(*size)
                 );
             }
@@ -355,7 +401,11 @@ fn check_backup(
         Region::Cms | Region::CmsCw => {
             let contents =
                 crate::backup::fetch_client_file_list(region, number, allow_insecure, proxy)?;
-            let (mut info, entries) = cms::parse_client_file_list_with_paths(&contents)?;
+            let (mut info, entries) = if region == Region::Cms {
+                cms::parse_client_file_list_with_view(allow_insecure, proxy, &contents)?
+            } else {
+                cms_cw::parse_client_file_list_with_view(allow_insecure, proxy, &contents)?
+            };
             info.build_number = number;
 
             if json {
@@ -365,7 +415,7 @@ fn check_backup(
                         "region": region.code(),
                         "build": info.build_number,
                         "version": info.version,
-                        "version_view": serde_json::Value::Null,
+                        "version_view": info.local_version_view,
                         "files": info.file_count,
                         "total_size": info.total_size,
                     })
@@ -375,6 +425,9 @@ fn check_backup(
                     filtered_totals(&entries, filter, info.file_count, info.total_size);
                 println!("  build:      {} (backup)", info.build_number);
                 println!("  version:    {}", info.version);
+                if let Some(ref view) = info.local_version_view {
+                    println!("  view:       {view}");
+                }
                 println!("  files:      {show_count}");
                 println!(
                     "  total size: {:.2} GB ({} bytes)",
@@ -388,6 +441,9 @@ fn check_backup(
             } else {
                 println!("  build:      {} (backup)", info.build_number);
                 println!("  version:    {}", info.version);
+                if let Some(ref view) = info.local_version_view {
+                    println!("  view:       {view}");
+                }
                 println!("  files:      {}", info.file_count);
                 println!(
                     "  total size: {:.2} GB ({} bytes)",

@@ -45,6 +45,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`http_get_text`] rather than being allowed to hang indefinitely.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Timeout for the optional display-version (`view`) lookup. It is cosmetic and
+/// only attempted once, so a blocked endpoint never stalls a check.
+const VIEW_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Maximum number of consecutive stalls (with no bytes received) tolerated for a
 /// single segment before it is reported as failed. The counter resets whenever
 /// any progress is made, so flaky-but-advancing connections keep going.
@@ -243,8 +247,13 @@ fn public_key() -> Result<RsaPublicKey> {
 /// `server-let` md5key.
 pub fn get_challenge_key(agent: &ureq::Agent) -> Result<String> {
     let xml = fetch_ctrl_xml(agent).context("failed to fetch v3ctrl.xml")?;
+    challenge_from_xml(&xml)
+}
+
+/// Build the launcher challenge key from a `v3ctrl.xml` document.
+fn challenge_from_xml(xml: &str) -> Result<String> {
     let (server_let_hex, client_hex) =
-        extract_md5keys(&xml).context("failed to parse md5keys from v3ctrl.xml")?;
+        extract_md5keys(xml).context("failed to parse md5keys from v3ctrl.xml")?;
 
     let public_key = public_key()?;
 
@@ -268,11 +277,14 @@ fn fetch_ctrl_xml(agent: &ureq::Agent) -> Result<String> {
 /// Retries up to [`HTTP_GET_TEXT_RETRIES`] times on transient failures (timeouts,
 /// connection errors, read errors). The last error is returned if all attempts fail.
 fn http_get_text(agent: &ureq::Agent, url: &str) -> Result<String> {
-    const HTTP_GET_TEXT_RETRIES: usize = 10;
+    http_get_text_with(agent, url, 10)
+}
 
+/// Like [`http_get_text`] with an explicit retry count (`0` = single attempt).
+fn http_get_text_with(agent: &ureq::Agent, url: &str, retries: usize) -> Result<String> {
     let mut last_err = anyhow!("no attempts made");
 
-    for _ in 0..=HTTP_GET_TEXT_RETRIES {
+    for _ in 0..=retries {
         let resp = match agent.get(url).call().context("HTTP request failed") {
             Ok(r) => r,
             Err(e) => {
@@ -533,21 +545,13 @@ pub struct ClientFileList {
     pub file_count: usize,
 }
 
-/// Download and parse the client file list summary.
+/// Fetch the raw `client_all_files_list.dat` contents for the selected build.
 ///
 /// When `build` is `Some(BuildSelection::Specific(n))`, the manifest for build
 /// `n` is fetched directly and an error is returned if that build does not exist
 /// on the server. `Some(BuildSelection::Default)` uses the build advertised by
 /// the launcher's initial file list. When `build` is `None`, the latest build
 /// is discovered by exhaustive search.
-pub fn get_client_file_list_info(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<ClientFileList> {
-    let (info, _) = get_client_file_list_full(allow_insecure, proxy, build)?;
-    Ok(info)
-}
-
-/// Fetch the raw `client_all_files_list.dat` contents for the selected build.
-///
-/// See [`get_client_file_list_info`] for the meaning of `build`.
 pub fn get_client_file_list_contents(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<String> {
     let agent = crate::net::agent(allow_insecure, proxy);
     let challenge_code = get_challenge_key(&agent).context("failed to obtain challenge code")?;
@@ -760,7 +764,7 @@ fn parse_version_from_local_xml(contents: &str, zone: &str) -> Option<String> {
 /// Download and parse the client file list, returning both the summary and the
 /// full list of `(forward-slash path, size)` pairs for every file entry.
 ///
-/// See [`get_client_file_list_info`] for the meaning of `build`.
+/// See [`get_client_file_list_contents`] for the meaning of `build`.
 pub fn get_client_file_list_full(allow_insecure: bool, proxy: Option<&str>, build: Option<BuildSelection>) -> Result<(ClientFileList, Vec<(String, u64)>)> {
     let agent = crate::net::agent(allow_insecure, proxy);
     let challenge_code = get_challenge_key(&agent).context("failed to obtain challenge code")?;
@@ -1006,6 +1010,95 @@ pub(crate) fn parse_client_file_list_with_paths(contents: &str) -> Result<(Clien
     ))
 }
 
+/// Parse a client file list and resolve its display version view.
+///
+/// The view (e.g. `V230.1`) is read from the build's `LocalVersion3.xml` on the
+/// download CDN, falling back to the patch metadata. The lookup is best-effort
+/// and uses short, single-attempt requests so it never stalls a check when the
+/// origin endpoints are unreachable; when it fails the view stays `None`.
+pub(crate) fn parse_client_file_list_with_view(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    contents: &str,
+) -> Result<(ClientFileList, Vec<(String, u64)>)> {
+    let (mut info, entries) = parse_client_file_list_with_paths(contents)?;
+    info.local_version_view = resolve_version_view(allow_insecure, proxy, contents);
+    Ok((info, entries))
+}
+
+/// Resolve the display version views for several raw client file lists,
+/// sharing a single control-file (challenge key) request.
+pub(crate) fn resolve_version_views(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    manifests: &[String],
+) -> Vec<Option<String>> {
+    let agent = view_lookup_agent(allow_insecure, proxy);
+    let challenge = view_lookup_challenge(&agent);
+
+    manifests
+        .iter()
+        .map(|contents| {
+            challenge
+                .as_deref()
+                .and_then(|challenge| resolve_version_view_with(&agent, challenge, contents))
+        })
+        .collect()
+}
+
+/// Resolve the display version view for raw client file list `contents`.
+fn resolve_version_view(
+    allow_insecure: bool,
+    proxy: Option<&str>,
+    contents: &str,
+) -> Option<String> {
+    let agent = view_lookup_agent(allow_insecure, proxy);
+    let challenge = view_lookup_challenge(&agent)?;
+    resolve_version_view_with(&agent, &challenge, contents)
+}
+
+/// Build a short-timeout agent for optional display-version lookups.
+fn view_lookup_agent(allow_insecure: bool, proxy: Option<&str>) -> ureq::Agent {
+    crate::net::agent_builder(allow_insecure, proxy)
+        .timeout_connect(VIEW_LOOKUP_TIMEOUT)
+        .timeout_read(VIEW_LOOKUP_TIMEOUT)
+        .build()
+}
+
+/// Fetch the launcher challenge key with a single attempt.
+fn view_lookup_challenge(agent: &ureq::Agent) -> Option<String> {
+    let xml = http_get_text_with(agent, config().ctrl_xml_url, 0).ok()?;
+    challenge_from_xml(&xml).ok()
+}
+
+/// Resolve the display version view using an existing agent and challenge key.
+fn resolve_version_view_with(
+    agent: &ureq::Agent,
+    challenge: &str,
+    contents: &str,
+) -> Option<String> {
+    let (_, entries) = parse_client_file_list_with_paths(contents).ok()?;
+
+    let version = contents
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|header| header.rsplit('|').next())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    let local_version_path = format!("{}/LocalVersion3.xml", config().data_dir);
+    let has_local_version = entries
+        .iter()
+        .any(|(path, _)| path.eq_ignore_ascii_case(&local_version_path));
+
+    if has_local_version {
+        fetch_local_version_xml_view_with(agent, challenge, &version, contents, 0)
+    } else {
+        fetch_version_view_for_with(agent, &version, 0)
+    }
+}
+
 /// Build a signed download URL for an arbitrary `path` (relative to the host).
 ///
 /// The path is signed with an MD5 of `<challengeCode><utc8Time><path>`, and the
@@ -1023,6 +1116,17 @@ fn fetch_local_version_xml_view(
     version: &str,
     contents: &str,
 ) -> Option<String> {
+    fetch_local_version_xml_view_with(agent, challenge_code, version, contents, 10)
+}
+
+/// Like [`fetch_local_version_xml_view`] with an explicit retry count.
+fn fetch_local_version_xml_view_with(
+    agent: &ureq::Agent,
+    challenge_code: &str,
+    version: &str,
+    contents: &str,
+    retries: usize,
+) -> Option<String> {
     // Re-parse the header to obtain the domain and base path.
     let header = contents.lines().find(|l| !l.trim().is_empty())?;
     let (domain, base_path) = parse_header_location(header).ok()?;
@@ -1034,7 +1138,7 @@ fn fetch_local_version_xml_view(
     let utc8_time = get_current_utc8_time();
     let url = build_signed_url_for_host(&domain, challenge_code, utc8_time, &path);
 
-    let body = http_get_text(agent, &url).ok()?;
+    let body = http_get_text_with(agent, &url, retries).ok()?;
     parse_local_version_xml_view(&body)
 }
 
@@ -1868,7 +1972,16 @@ pub fn download_client(
 /// Returns `None` when the patch data cannot be fetched or the version is not
 /// listed.
 fn fetch_version_view_for(agent: &ureq::Agent, version: &str) -> Option<String> {
-    let body = http_get_text(agent, config().patch_data_url).ok()?;
+    fetch_version_view_for_with(agent, version, 10)
+}
+
+/// Like [`fetch_version_view_for`] with an explicit retry count.
+fn fetch_version_view_for_with(
+    agent: &ureq::Agent,
+    version: &str,
+    retries: usize,
+) -> Option<String> {
+    let body = http_get_text_with(agent, config().patch_data_url, retries).ok()?;
     let data: PatchData = serde_json::from_str(&body).ok()?;
     data.packages
         .iter()

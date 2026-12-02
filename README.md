@@ -177,6 +177,8 @@ The manifest is mirrored in `HikariCalyx/cmsdl_manifest` on GitHub and Gitee. Co
 ./cmsdl tms --check --use-backup --json
 ```
 
+The same fallback applies without `--use-backup`: if `--check --build <NUMBER>` names a build the origin server no longer serves (for example a hidden build such as 1256), cmsdl reads that build from the backup mirrors automatically and marks the result `(backup)`. When the origin server cannot be queried at all and no `--build` is given, the newest mirrored build is used instead.
+
 ### Upgrade path check
 Before patching, check whether the incremental patches needed to reach a version are actually smaller than downloading the full client for that version:
 ```bash
