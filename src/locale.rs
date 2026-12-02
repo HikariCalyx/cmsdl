@@ -377,4 +377,14 @@ mod tests {
         );
         assert!(!is_network_connect_error(&err));
     }
+
+    /// A pre-release patch that exists but failed to download is a network
+    /// error, not "the patch is not published yet".
+    #[test]
+    fn failed_patch_download_is_not_reported_as_unpublished() {
+        let err = anyhow::anyhow!("download segment stalled after 30 retries").context(
+            "patch from version 283 to version 284 is published, but downloading it failed",
+        );
+        assert_eq!(tr_error(&err), tr("gui-error-network", &[]));
+    }
 }

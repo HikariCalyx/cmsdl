@@ -150,6 +150,11 @@ struct WzPatch {
 /// decompressed patch stream.
 const PATCH_STREAM_FILE: &str = ".cmsdl_patch_stream";
 
+/// Marker written once [`PATCH_STREAM_FILE`] is fully decompressed.  It records
+/// the source patch's size so an interrupted apply can reuse the stream
+/// instead of downloading and decompressing the patch again.
+const PATCH_STREAM_READY: &str = ".cmsdl_patch_stream.done";
+
 /// Read/write chunk size used for all patch I/O.
 const IO_CHUNK: usize = 1 << 20; // 1 MiB
 
@@ -624,9 +629,22 @@ fn load_wzpatch(path: &Path, scratch_dir: &Path) -> Result<WzPatch> {
     }
 
     let scratch = scratch_dir.join(PATCH_STREAM_FILE);
+    // Drop a marker left by an older attempt before rewriting the stream, so a
+    // half-written stream can never be mistaken for a complete one.
+    let ready = scratch_dir.join(PATCH_STREAM_READY);
+    let _ = std::fs::remove_file(&ready);
     decompress_body_to_file(&file, block.start + 16, block.len - 16, &scratch)?;
     drop(file);
 
+    // Record that the stream is complete: an apply interrupted from here on
+    // reuses it instead of downloading the patch again.
+    let _ = std::fs::write(&ready, file_len.to_string());
+
+    load_wzpatch_stream(scratch)
+}
+
+/// Read a patch from an already-decompressed scratch stream.
+fn load_wzpatch_stream(scratch: PathBuf) -> Result<WzPatch> {
     let stream = PatchStream::open(scratch)?;
     // Parse patch parts (handles the KMST1125 hash list if present).
     let (parts, is_kmst1125, old_file_hashes) = parse_patch_parts(&stream)?;
@@ -903,6 +921,7 @@ pub fn apply_patches(
         // Already at the target version - still keep MapleStory.exe current by
         // fetching the standalone executable hotfix (ExePatch.dat), if any is
         // published for this version.
+        cleanup_patch_work_dirs(target_dir);
         if ensure_latest_minor_patch(target_dir, target_version, allow_insecure, proxy) {
             return Ok(PatchOutcome::MinorPatchApplied);
         }
@@ -915,6 +934,7 @@ pub fn apply_patches(
             "client is at version {}, which is newer than the requested target {}; nothing to patch.",
             current_version, target_version
         );
+        cleanup_patch_work_dirs(target_dir);
         return Ok(PatchOutcome::AlreadyUpToDate);
     }
 
@@ -931,11 +951,18 @@ pub fn apply_patches(
 
     let mut current = current_version;
     let mut all_corrupted: Vec<String> = Vec::new();
+    // The newest patch whose download failed.  Reported instead of the
+    // "patch not published yet" message: the patch exists, it just could not
+    // be fetched (a resumed run picks up where it stopped).
+    let mut download_failure: Option<(i16, i16, anyhow::Error)>;
     // Track how many patches have been downloaded so far (for the global
     // "part X of ?" counter across multiple patch files).
     let patch_index = AtomicUsize::new(0);
 
     loop {
+        // Only failures from the current attempt matter: an earlier iteration
+        // that applied a patch moved `current` forward.
+        download_failure = None;
         // Try to find a patch from `current` to `target_version`, falling back
         // to progressively closer versions.
         let mut patch_found = false;
@@ -946,73 +973,110 @@ pub fn apply_patches(
             let patch_url = build_patch_url(current, target);
             let zip_name = format!("{:05}to{:05}.patch", current, target);
             let dest = patchdata.join(&zip_name);
-
-            plog!("trying patch: {} -> {} ({})", current, target, patch_url);
-
-            // Probe the URL to get the file size.  Try the primary (http://)
-            // URL first; if that fails try the https:// equivalent.
-            let fallback_url: String;
-            let (size, download_url) = match probe_file_size(&agent, &patch_url) {
-                Ok(s) if s > 0 => (s, patch_url.as_str()),
-                Ok(_) => {
-                    plog!("  server returned empty file; skipping.");
-                    continue;
-                }
-                Err(e) => {
-                    // Try fallback to HTTPS.
-                    fallback_url = patch_url.replacen("http://", "https://", 1);
-                    plog!("  primary URL failed: {:#}; trying {}", e, fallback_url);
-                    match probe_file_size(&agent, &fallback_url) {
-                        Ok(s) if s > 0 => (s, fallback_url.as_str()),
-                        Ok(_) => {
-                            plog!("  server returned empty file (fallback); skipping.");
-                            continue;
-                        }
-                        Err(_) => {
-                            continue;
-                        }
-                    }
-                }
-            };
+            let work_dir = patch_work_dir(&patchdata, &zip_name);
 
             // Report to the GUI that we are installing this update.
             let cur_str = current.to_string();
             let tgt_str = target.to_string();
-            crate::progress::installing(&cur_str, &tgt_str);
-            crate::progress::begin_download(1, 1, size);
 
-            plog!("  [{}/?] downloading {} ({:.2} MiB)...",
-                patch_index.load(Ordering::Relaxed) + 1,
-                zip_name,
-                size as f64 / (1024.0 * 1024.0));
-
-            if let Err(e) = download_patch_to_file(&agent, download_url, &dest, size) {
-                plog!("  failed to download {}: {:#}", zip_name, e);
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::fs::remove_file(crate::resume::progress_path(&dest));
-                continue;
+            // A previous run may have finished decompressing this patch and
+            // been interrupted while applying it.  The decompressed stream is
+            // on disk, so neither the patch file nor a new download is needed.
+            let mut reused: Option<Result<WzPatch>> = None;
+            if reusable_patch_stream(&work_dir, &dest) {
+                plog!("  reusing the decompressed patch for {} -> {} (skipping download).",
+                    current, target);
+                crate::progress::installing(&cur_str, &tgt_str);
+                crate::progress::loading_patch();
+                match load_wzpatch_stream(work_dir.join(PATCH_STREAM_FILE)) {
+                    Ok(patch) => reused = Some(Ok(patch)),
+                    Err(e) => {
+                        // The saved stream is unusable: drop it and fetch the
+                        // patch again rather than failing the whole update.
+                        plog!("  saved decompressed patch is unusable: {:#}", e);
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                    }
+                }
             }
-            patch_index.fetch_add(1, Ordering::Relaxed);
 
-            plog!("  applying {}...", zip_name);
-            // Reading + decompressing + parsing the downloaded patch is the
-            // (short) pause seen before the pre-patch checksum phase, surfaced
-            // on the GUI.  The decompressed stream goes to a scratch file inside
-            // the client, so a multi-gigabyte patch never has to be resident.
-            crate::progress::loading_patch();
-            let temp_dir = create_temp_dir(target_dir)?;
-            let loaded = load_wzpatch(&dest, &temp_dir);
-            // The download has been consumed as a whole; release it before the
-            // apply phase starts.
-            let _ = std::fs::remove_file(&dest);
+            let loaded = match reused {
+                Some(loaded) => loaded,
+                None => {
+                    plog!("trying patch: {} -> {} ({})", current, target, patch_url);
+
+                    // Probe the URL to get the file size.  Try the primary
+                    // (http://) URL first; if that fails try the https://
+                    // equivalent.
+                    let fallback_url: String;
+                    let (size, download_url) = match probe_file_size(&agent, &patch_url) {
+                        Ok(s) if s > 0 => (s, patch_url.as_str()),
+                        Ok(_) => {
+                            plog!("  server returned empty file; skipping.");
+                            continue;
+                        }
+                        Err(e) => {
+                            // Try fallback to HTTPS.
+                            fallback_url = patch_url.replacen("http://", "https://", 1);
+                            plog!("  primary URL failed: {:#}; trying {}", e, fallback_url);
+                            match probe_file_size(&agent, &fallback_url) {
+                                Ok(s) if s > 0 => (s, fallback_url.as_str()),
+                                Ok(_) => {
+                                    plog!("  server returned empty file (fallback); skipping.");
+                                    continue;
+                                }
+                                Err(_) => {
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+
+                    crate::progress::installing(&cur_str, &tgt_str);
+                    crate::progress::begin_download(1, 1, size);
+
+                    plog!("  [{}/?] downloading {} ({:.2} MiB)...",
+                        patch_index.load(Ordering::Relaxed) + 1,
+                        zip_name,
+                        size as f64 / (1024.0 * 1024.0));
+
+                    if let Err(e) = download_patch_to_file(&agent, download_url, &dest, size) {
+                        // The partial file and its `.cmsdl` sidecar are kept,
+                        // so the next run resumes from the recorded offsets
+                        // instead of starting over.
+                        plog!("  failed to download {}: {:#}", zip_name, e);
+                        if download_failure.is_none() {
+                            download_failure = Some((current, target, e));
+                        }
+                        continue;
+                    }
+                    patch_index.fetch_add(1, Ordering::Relaxed);
+
+                    plog!("  applying {}...", zip_name);
+                    // Reading + decompressing + parsing the downloaded patch is
+                    // the (short) pause seen before the pre-patch checksum
+                    // phase, surfaced on the GUI.  The decompressed stream goes
+                    // to a scratch file inside the client, so a multi-gigabyte
+                    // patch never has to be resident.
+                    crate::progress::loading_patch();
+                    std::fs::create_dir_all(&work_dir).with_context(|| {
+                        format!("failed to create {}", work_dir.display())
+                    })?;
+                    let loaded = load_wzpatch(&dest, &work_dir);
+                    // The download has been consumed as a whole; release it
+                    // before the apply phase starts.
+                    let _ = std::fs::remove_file(&dest);
+                    loaded
+                }
+            };
+
             let result = match loaded {
-                Ok(patch) => apply_patch_data(&patch, target_dir, &temp_dir),
+                Ok(patch) => apply_patch_data(&patch, target_dir, &work_dir),
                 Err(e) => Err(e.context(format!(
                     "failed to read downloaded patch {}",
                     dest.display()
                 ))),
             };
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            let _ = std::fs::remove_dir_all(&work_dir);
             let corrupted = result
                 .with_context(|| format!("failed to apply patch {} -> {}", current, target))?;
 
@@ -1066,6 +1130,14 @@ pub fn apply_patches(
     // successful patch run: the client stays behind the newest published
     // version instead.
     if pre_release && current < target_version {
+        // A patch that exists but failed to download is not the same as a
+        // patch that was never published: surface the real download error.
+        if let Some((from, to, e)) = download_failure {
+            return Err(e.context(format!(
+                "patch from version {} to version {} is published, but downloading it failed",
+                from, to
+            )));
+        }
         bail!(
             "no applicable patch from version {} to version {}: the {} manifest \
              publishes that client, but the patch server does not have a patch \
@@ -1079,6 +1151,7 @@ pub fn apply_patches(
     if current == target_version {
         // All patch files applied - fetch the standalone executable hotfix for
         // the version the client is now on.
+        cleanup_patch_work_dirs(target_dir);
         ensure_latest_minor_patch(target_dir, target_version, allow_insecure, proxy);
     }
     plog!("patching successful: now at version {}.", current);
@@ -1620,23 +1693,33 @@ fn download_patch_to_file(
 
     let segments = effective_segments(size, SEGMENTS_PER_FILE);
 
-    if segments <= 1 || size == 0 || !supports_ranges(agent, url) {
-        // Single resumable stream.
-        let _ = std::fs::remove_file(crate::resume::progress_path(dest));
-        download_single_stream(agent, url, dest, size, &pb, Some(&dl_progress))?;
+    // A `.cmsdl` sidecar next to a pre-allocated file of the expected size
+    // means a previous run was interrupted mid-download.  Trust it even when
+    // the range probe below fails, so a flaky connection never throws away
+    // work that is already on disk.
+    let progress_path = crate::resume::progress_path(dest);
+    let saved_opt = crate::resume::read_progress(&progress_path)
+        .filter(|_| dest.exists())
+        .filter(|_| dest.metadata().map_or(false, |m| m.len() == size))
+        .and_then(|s| crate::resume::build_resume_ranges(&s, size).map(|(r, pre)| (s, r, pre)));
+
+    let resuming_segments = saved_opt.is_some();
+    if !resuming_segments && (segments <= 1 || size == 0 || !supports_ranges(agent, url)) {
+        // A sidecar that could not be resumed belongs to a segmented layout a
+        // single stream cannot continue, so drop both it and its file.
+        if std::fs::remove_file(&progress_path).is_ok() {
+            let _ = std::fs::remove_file(dest);
+        }
+        if let Err(e) = download_single_stream(agent, url, dest, size, &pb, Some(&dl_progress)) {
+            pb.finish_and_clear();
+            return Err(e);
+        }
     } else {
         // Multi-segment: resume from saved progress or start fresh.
-        let progress_path = crate::resume::progress_path(dest);
-        let saved_opt = crate::resume::read_progress(&progress_path)
-            .filter(|_| dest.exists())
-            .filter(|_| dest.metadata().map_or(false, |m| m.len() == size));
-
         let ranges: Vec<(u64, u64)>;
         let progress: crate::resume::FileProgress;
 
-        if let Some(saved) = saved_opt
-            .and_then(|s| crate::resume::build_resume_ranges(&s, size).map(|(r, pre)| (s, r, pre)))
-        {
+        if let Some(saved) = saved_opt {
             let (saved_segs, resume_ranges, pre_completed) = saved;
             pb.inc(pre_completed);
             dl_progress.store(pre_completed as usize, Ordering::Relaxed);
@@ -1688,7 +1771,17 @@ fn download_patch_to_file(
         });
 
         if let Some(e) = first_err.into_inner().unwrap() {
+            let downloaded = pb.position();
             pb.finish_and_clear();
+            if !resuming_segments && downloaded == 0 {
+                // Nothing was received: drop the empty pre-allocated file so it
+                // does not keep reserving disk space.
+                let _ = std::fs::remove_file(dest);
+                let _ = std::fs::remove_file(&progress_path);
+                plog!("    no data received; discarded the empty download file.");
+            } else {
+                plog!("    keeping the partial download; the next attempt resumes it.");
+            }
             return Err(e);
         }
 
@@ -1702,6 +1795,9 @@ fn download_patch_to_file(
 
 /// Download as a single resumable stream (for small files or servers without
 /// range support).
+///
+/// Unlike a segmented download the file is not pre-allocated, so its length is
+/// the progress: an interrupted run resumes from the bytes already on disk.
 fn download_single_stream(
     agent: &ureq::Agent,
     url: &str,
@@ -1713,11 +1809,25 @@ fn download_single_stream(
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(true)
         .open(dest)
         .with_context(|| format!("failed to create {}", dest.display()))?;
 
-    let mut pos = 0u64;
+    // Resume from what a previous run left behind instead of starting over.
+    let existing = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut pos = single_stream_resume_pos(existing, size);
+    file.set_len(pos)
+        .with_context(|| format!("failed to truncate {}", dest.display()))?;
+
+    pb.set_position(pos);
+    if let Some(dp) = dl_progress {
+        dp.store(pos as usize, Ordering::Relaxed);
+    }
+    crate::progress::download_progress(pos);
+
+    if size != 0 && pos >= size {
+        return Ok(());
+    }
+
     let mut stalls = 0usize;
 
     while size == 0 || pos < size {
@@ -1823,6 +1933,18 @@ fn effective_segments(size: u64, max_segments: usize) -> usize {
     by_size.min(max_segments).max(1)
 }
 
+/// Starting offset for a single-stream download: the length of a partial file
+/// left by an interrupted run, clamped to `size`.
+///
+/// An unknown size (`0`) cannot be validated, so it always restarts.
+fn single_stream_resume_pos(existing: u64, size: u64) -> u64 {
+    if size == 0 {
+        0
+    } else {
+        existing.min(size)
+    }
+}
+
 /// Stream a range request starting at `*pos` (open-ended) into `file`.
 fn stream_range(
     agent: &ureq::Agent,
@@ -1841,8 +1963,15 @@ fn stream_range(
     let mut reader = resp.into_reader();
 
     if status == 200 && *pos != 0 {
+        // The server ignored the range request: restart this file from byte 0.
         *pos = 0;
         pb.set_position(0);
+        file.set_len(0)
+            .context("failed to truncate partial download")?;
+        if let Some(dp) = dl_progress {
+            dp.store(0, Ordering::Relaxed);
+            crate::progress::download_progress(0);
+        }
     }
     file.seek(SeekFrom::Start(*pos))
         .context("failed to seek before resuming")?;
@@ -1881,7 +2010,13 @@ fn stream_bounded(
         .set("Range", &format!("bytes={}-{}", *pos, end))
         .call()
         .context("HTTP range request failed")?;
+    let status = resp.status();
     let mut reader = resp.into_reader();
+    if status != 206 && *pos != 0 {
+        // A 200 here means the whole file was sent: writing it at `pos` would
+        // corrupt the resumed download.
+        bail!("server ignored the range request (HTTP {status})");
+    }
 
     file.seek(SeekFrom::Start(*pos))
         .context("failed to seek before resuming")?;
@@ -2466,6 +2601,49 @@ fn apply_patch_data(patch: &WzPatch, target_dir: &Path, temp_dir: &Path) -> Resu
     corrupted.sort();
     corrupted.dedup();
     Ok(corrupted)
+}
+
+/// Scratch directory holding the decompressed stream and staged files for one
+/// patch.  The name is derived from the patch pair, so an apply interrupted by
+/// a crash can reuse the decompressed stream on the next run.
+fn patch_work_dir(patchdata: &Path, zip_name: &str) -> PathBuf {
+    patchdata.join(format!("{zip_name}.work"))
+}
+
+/// Whether `work_dir` holds a complete decompressed patch stream for the patch
+/// file at `patch_file`.
+///
+/// The ready marker records the source patch's size.  The patch file is deleted
+/// before the apply phase, so a missing patch file is expected; when it is
+/// still around it must be the file the stream was produced from.
+fn reusable_patch_stream(work_dir: &Path, patch_file: &Path) -> bool {
+    let stream = work_dir.join(PATCH_STREAM_FILE);
+    let ready = work_dir.join(PATCH_STREAM_READY);
+    if !stream.is_file() || !ready.is_file() {
+        return false;
+    }
+    let recorded = std::fs::read_to_string(&ready)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    match (recorded, patch_file.metadata()) {
+        (Some(recorded), Ok(meta)) => meta.len() == recorded,
+        (Some(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// Remove leftover decompressed-patch work directories.  Called when no patch
+/// is about to be applied, so none of them can be reused.
+fn cleanup_patch_work_dirs(target_dir: &Path) {
+    let patchdata = target_dir.join("patchdata");
+    let Ok(entries) = std::fs::read_dir(&patchdata) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().ends_with(".patch.work") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Create a temporary directory for patch work files.
@@ -3443,6 +3621,281 @@ mod tests {
             "the partially written temp file must be removed"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// A single-stream download resumes from the bytes left by an interrupted
+    /// run; only an unknown total length forces a restart.
+    #[test]
+    fn single_stream_resume_position_follows_the_partial_file() {
+        assert_eq!(single_stream_resume_pos(0, 1000), 0);
+        assert_eq!(single_stream_resume_pos(400, 1000), 400);
+        assert_eq!(single_stream_resume_pos(1000, 1000), 1000);
+        // A leftover larger than the expected size is clamped.
+        assert_eq!(single_stream_resume_pos(1200, 1000), 1000);
+        // Unknown size: a leftover cannot be validated, so start over.
+        assert_eq!(single_stream_resume_pos(400, 0), 0);
+    }
+
+    /// An interrupted single-stream download must continue from the existing
+    /// file instead of truncating it and fetching everything again.
+    #[test]
+    fn single_stream_download_resumes_from_the_partial_file() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let root = temp_root("single_stream_resume");
+        let dest = root.join("patch.bin");
+        let content: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let size = content.len() as u64;
+        let partial = 1000usize;
+        std::fs::write(&dest, &content[..partial])?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let served = content.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut start = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("range: bytes=") {
+                    start = v
+                        .split('-')
+                        .next()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            let body = &served[start..];
+            write!(
+                stream,
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                 Content-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                start,
+                served.len() - 1,
+                served.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            start
+        });
+
+        let url = format!("http://{addr}/patch.bin");
+        let agent = ureq::AgentBuilder::new().build();
+        download_single_stream(&agent, &url, &dest, size, &ProgressBar::hidden(), None)?;
+
+        let requested_from = server.join().unwrap();
+        assert_eq!(requested_from, partial, "the download must resume, not restart");
+        assert_eq!(std::fs::read(&dest)?, content);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Build a minimal, valid `.patch` file: the WzPatch header followed by a
+    /// zlib stream that decompresses to an empty part list.
+    fn synthetic_wzpatch(path: &Path) -> Result<u64> {
+        use std::io::Write as _;
+        let mut body = Vec::new();
+        {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(&mut body, flate2::Compression::default());
+            enc.write_all(&[])?;
+            enc.finish()?;
+        }
+        let mut data = WZPATCH_MAGIC.to_vec();
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&body);
+        std::fs::write(path, &data)?;
+        Ok(data.len() as u64)
+    }
+
+    /// Decompressing a patch leaves a ready marker behind, and the stream stays
+    /// reusable after the patch file is gone (the state left by an interrupted
+    /// apply), so the patch does not have to be downloaded again.
+    #[test]
+    fn decompressed_patch_stream_is_reusable() -> Result<()> {
+        let root = temp_root("stream_reuse");
+        let patchdata = root.join("patchdata");
+        std::fs::create_dir_all(&patchdata)?;
+        let patch = patchdata.join("00283to00284.patch");
+        synthetic_wzpatch(&patch)?;
+        let work = patch_work_dir(&patchdata, "00283to00284.patch");
+
+        assert!(!reusable_patch_stream(&work, &patch), "nothing to reuse yet");
+
+        std::fs::create_dir_all(&work)?;
+        let loaded = load_wzpatch(&patch, &work)?;
+        assert!(loaded.parts.is_empty());
+        assert!(
+            work.join(PATCH_STREAM_READY).is_file(),
+            "finishing the decompression must write the ready marker"
+        );
+        assert!(reusable_patch_stream(&work, &patch));
+
+        // A patch file of a different size invalidates the saved stream.
+        let other = patchdata.join("other.patch");
+        std::fs::write(&other, vec![0u8; 7])?;
+        assert!(!reusable_patch_stream(&work, &other));
+
+        // The real flow deletes the patch file before applying; the stream and
+        // its marker still allow a resume without downloading.
+        std::fs::remove_file(&patch)?;
+        assert!(reusable_patch_stream(&work, &patch));
+        let reused = load_wzpatch_stream(work.join(PATCH_STREAM_FILE))?;
+        assert!(reused.parts.is_empty());
+
+        drop(reused);
+        drop(loaded);
+        assert!(!work.join(PATCH_STREAM_FILE).exists());
+        assert!(!reusable_patch_stream(&work, &patch));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Only decompressed-patch work directories are cleaned up, never the
+    /// downloaded patch files or other scratch directories.
+    #[test]
+    fn cleanup_removes_only_patch_work_dirs() -> Result<()> {
+        let root = temp_root("work_dir_cleanup");
+        let patchdata = root.join("patchdata");
+        let work = patch_work_dir(&patchdata, "00283to00284.patch");
+        std::fs::create_dir_all(&work)?;
+        let tmp = patchdata.join("tmp_ffff");
+        std::fs::create_dir_all(&tmp)?;
+        let patch_file = patchdata.join("00283to00284.patch");
+        std::fs::write(&patch_file, b"partial")?;
+
+        cleanup_patch_work_dirs(&root);
+
+        assert!(!work.exists(), "the decompressed-patch dir must be removed");
+        assert!(tmp.is_dir(), "unrelated scratch dirs must be kept");
+        assert!(patch_file.is_file(), "patch files must be kept");
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// A segmented download with a saved `.cmsdl` sidecar resumes from the
+    /// recorded offsets even when the range probe fails, instead of restarting
+    /// from byte 0.
+    #[test]
+    fn segmented_download_resumes_from_the_sidecar() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let root = temp_root("segmented_resume");
+        let dest = root.join("patch.bin");
+        let content: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let size = content.len() as u64;
+
+        // Pretend a previous run downloaded part of two segments and stopped.
+        std::fs::write(&dest, &content)?;
+        let segments = vec![(0u64, 1999u64), (2000u64, size - 1)];
+        let saved = crate::resume::FileProgress::new(&dest, &segments)?;
+        saved.update(0, 1000);
+        saved.update(1, 2000);
+        drop(saved); // the sidecar stays behind
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let served = content.clone();
+        let requested = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let requested_bg = Arc::clone(&requested);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut range: Option<(usize, usize)> = None;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        let start: usize = a.parse().unwrap_or(0);
+                        let end: usize = if b.is_empty() {
+                            served.len() - 1
+                        } else {
+                            b.parse().unwrap_or(served.len() - 1)
+                        };
+                        range = Some((start, end.min(served.len() - 1)));
+                    }
+                }
+                match range {
+                    // Answering the `bytes=0-0` probe with 200 makes
+                    // `supports_ranges` report false.
+                    Some((0, 0)) | None => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            served.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&served).unwrap();
+                    }
+                    Some((start, end)) => {
+                        requested_bg.lock().unwrap().push(start as u64);
+                        let body = &served[start..=end];
+                        write!(
+                            stream,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                             Content-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            start,
+                            end,
+                            served.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/patch.bin");
+        let agent = ureq::AgentBuilder::new().build();
+        download_patch_to_file(&agent, &url, &dest, size)?;
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert_eq!(std::fs::read(&dest)?, content);
+        let starts = requested.lock().unwrap().clone();
+        assert!(!starts.is_empty(), "the resumed download must request data");
+        assert!(
+            starts.iter().all(|&s| s >= 984),
+            "resumed ranges must not restart at 0: {starts:?}"
+        );
+        assert!(
+            !crate::resume::progress_path(&dest).exists(),
+            "the sidecar must be removed once the download completes"
+        );
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

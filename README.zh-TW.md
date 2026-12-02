@@ -100,6 +100,8 @@
 
 客戶端主程式會保持最新：當 `MapleStory.exe` 缺失，或仍是清單中列出的原始版本時，會改為下載並安裝目前版本對應的獨立主程式 Hotfix（`ExePatch.dat`）；已被 Hotfix 替換過的主程式不會被再次覆蓋。
 
+更新檔下載（包括體積較大的增量更新檔）如果中斷，下次執行更新時會從中斷處繼續，而不會從頭重新下載。如果更新檔已下載並解壓縮，即使套用過程被中斷，下次也會直接重用已解壓縮的更新檔，不再重新下載。
+
 - 只下載所有路徑中包含_Canvas，String，Reactor的檔案到 /path/to/tms/client：
 ```bash
 ./cmsdl tms --download /path/to/tms/client --filter="_Canvas:String:Reactor"

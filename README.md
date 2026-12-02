@@ -130,6 +130,8 @@ The client executable is kept current: when `MapleStory.exe` is missing, or is s
 ./cmsdl tms --patch latest /path/to/tms/client
 ```
 
+An interrupted patch download (including the large incremental patch files) resumes from where it stopped the next time the patch runs, instead of starting over. If the patch was already downloaded and decompressed, an interrupted apply reuses it without fetching the patch again.
+
 ### Save a manifest
 Save the region's manifest file, for example for inspection or offline use:
 ```bash

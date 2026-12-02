@@ -100,6 +100,8 @@
 
 客户端主程序会保持最新：当 `MapleStory.exe` 缺失，或仍是清单中列出的原始版本时，会改为下载并安装当前版本对应的独立主程序热修复（`ExePatch.dat`）；已被热修复替换过的主程序不会被再次覆盖。
 
+补丁下载（包括体积较大的增量补丁）如果中断，下次运行打补丁时会从中断处继续，而不会从头重新下载。如果补丁已经下载并解压，即使应用过程被中断，下次也会直接复用已解压的补丁，不再重新下载。
+
 - 只下载所有路径中包含_Canvas，String，Reactor的文件到 /path/to/tms/client：
 ```bash
 ./cmsdl tms --download /path/to/tms/client --filter="_Canvas:String:Reactor"
