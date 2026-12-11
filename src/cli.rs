@@ -8,7 +8,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 #[command(group(
     ArgGroup::new("action")
         .required(true)
-        .args(["check", "download", "get_bit_torrent", "save_manifest", "generate_manifest", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check", "check_wz_version"]),
+        .args(["check", "download", "get_bit_torrent", "save_manifest", "generate_manifest", "patch", "patch_file", "create_shortcut", "create_patch", "maintenance", "clear_nxoverlay", "upgrade_path_check", "check_wz_version", "sniffer"]),
 ))]
 pub struct Cli {
     /// The region to operate on (case-insensitive).
@@ -241,6 +241,28 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", hide = true)]
     pub check_wz_version: Option<PathBuf>,
 
+    /// Check whether a single file exists on the CMS download server and
+    /// print its size and last-modified date.
+    ///
+    /// Requires `--file`, a numeric `--build`, and `--localversion`, e.g.
+    /// `cmsdl cms --sniffer --file mxd/Data/Base/Base.wz --build 1256
+    /// --localversion 0.0.0.39`. Only valid for `cms` and `cms_cw`.
+    #[arg(long)]
+    pub sniffer: bool,
+
+    /// File path (relative to the client root) to look up with `--sniffer`.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<String>,
+
+    /// With `--sniffer`, probe every build in an inclusive range (e.g.
+    /// `--build-range 1257-1300`) and list the builds where the file exists.
+    /// Replaces `--build`.
+    #[arg(long, value_name = "START-END")]
+    pub build_range: Option<BuildRange>,
+    /// Client version string used to locate the file with `--sniffer`
+    /// (e.g. `0.0.0.39`).
+    #[arg(long, value_name = "VERSION")]
+    pub localversion: Option<String>,
     /// Use a specific maintenance notice ID (with `--download` or
     /// `--maintenance`).  Bypasses the normal latest-maintenance search.
     #[arg(long, value_name = "ID")]
@@ -367,6 +389,28 @@ pub struct Cli {
     pub proxy: Option<Option<String>>,
 }
 
+/// An inclusive build-number range parsed from `START-END`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl std::str::FromStr for BuildRange {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("invalid build range '{value}': expected START-END, e.g. 1257-1300");
+        let (a, b) = value.trim().split_once('-').ok_or_else(bad)?;
+        let start: u32 = a.trim().parse().map_err(|_| bad())?;
+        let end: u32 = b.trim().parse().map_err(|_| bad())?;
+        if start > end {
+            return Err(format!("invalid build range '{value}': start is greater than end"));
+        }
+        Ok(BuildRange { start, end })
+    }
+}
+
 /// Supported game regions.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
@@ -467,6 +511,8 @@ pub enum Action {
     ClearNxOverlay,
     /// Print the WZ version of a client's `Base.wz` (undocumented helper).
     CheckWzVersion { path: PathBuf },
+    /// Probe a single file on the CDN for existence, size and mtime.
+    Sniffer { file: String, build: u32, build_end: Option<u32>, version: String },
     /// Apply a local `.patch` file directly (TMS format).
     PatchFile { patch_path: PathBuf, target_dir: PathBuf },
     /// Compare the total size of the incremental patch chain to a target
@@ -489,6 +535,40 @@ impl Cli {
             }
             return Ok(Action::CheckWzVersion {
                 path: sanitize_path(path),
+            });
+        }
+
+        if self.sniffer {
+            if !matches!(self.region, Region::Cms | Region::CmsCw) {
+                anyhow::bail!("--sniffer is only supported for region 'cms' (or 'cms_cw')");
+            }
+            let file = self
+                .file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--sniffer requires --file <PATH>"))?;
+            let version = self
+                .localversion
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--sniffer requires --localversion <VERSION>"))?;
+            let (build, build_end) = match (self.build, self.build_range) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("--build and --build-range cannot be used together")
+                }
+                (Some(crate::cms::BuildSelection::Specific(n)), None) => (n, None),
+                (None, Some(r)) => (r.start, Some(r.end)),
+                _ => anyhow::bail!(
+                    "--sniffer requires a numeric --build <NUMBER> or --build-range <START-END>"
+                ),
+            };
+            return Ok(Action::Sniffer {
+                file: file.to_owned(),
+                build,
+                build_end,
+                version: version.to_owned(),
             });
         }
 

@@ -326,6 +326,9 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             println!("NxOverlay cleanup is only available on Windows.");
         }
+        Action::Sniffer { file, build, build_end, version } => {
+            downloader::sniff(cli.region, &file, build, build_end, &version, cli.allow_insecure, proxy)?
+        }
         Action::CheckWzVersion { path } => {
             // Only the version number goes to stdout: the installer captures
             // it with `nsExec::ExecToStack`.

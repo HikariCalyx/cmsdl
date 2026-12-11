@@ -1067,6 +1067,103 @@ pub fn save_manifest(
     Ok(())
 }
 
+/// Check whether a file exists on the CMS/CMS CW download server and print its
+/// size and last-modified date.
+///
+/// With `build_end` set, every build in `build..=build_end` is probed in
+/// parallel and only the builds where the file exists are listed. Exits with
+/// status 1 when the file is not found in any probed build.
+pub fn sniff(
+    region: Region,
+    file: &str,
+    build: u32,
+    build_end: Option<u32>,
+    version: &str,
+    allow_insecure: bool,
+    proxy: Option<&str>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let probe = move || -> Result<Vec<(u32, Result<Option<cms::SniffResult>>)>> {
+        let agent = cms::metadata_agent(allow_insecure, proxy);
+        let challenge =
+            cms::get_challenge_key(&agent).context("failed to obtain challenge code")?;
+        let last = build_end.unwrap_or(build);
+        let next = AtomicU32::new(build);
+        let results = std::sync::Mutex::new(Vec::new());
+        let workers = if build_end.is_some() { 8 } else { 1 };
+        // The active region config is process-global, so worker threads see it.
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let n = next.fetch_add(1, Ordering::SeqCst);
+                    if n > last || n < build {
+                        break;
+                    }
+                    let mut r = cms::sniff_file(&agent, &challenge, n, version, file);
+                    // Retry transport errors a few times; 403/404 is a definite answer.
+                    for _ in 0..3 {
+                        if r.is_ok() {
+                            break;
+                        }
+                        r = cms::sniff_file(&agent, &challenge, n, version, file);
+                    }
+                    results.lock().unwrap().push((n, r));
+                });
+            }
+        });
+        let mut v = results.into_inner().unwrap();
+        v.sort_by_key(|(n, _)| *n);
+        Ok(v)
+    };
+    let results = match region {
+        Region::Cms => probe()?,
+        Region::CmsCw => cms::with_config(cms_cw::CW_CONFIG, probe)?,
+        _ => bail!("--sniffer is only supported for region 'cms' (or 'cms_cw')"),
+    };
+
+    let ranged = build_end.is_some();
+    let mut found = 0usize;
+    for (n, r) in &results {
+        match r {
+            Ok(Some(r)) => {
+                found += 1;
+                if ranged {
+                    println!("build {n}: exists, {} bytes ({}), last modified {}",
+                        r.size, human_size(r.size), r.last_modified.as_deref().unwrap_or("unknown"));
+                } else {
+                    println!("file: {file}");
+                    println!("exists: yes");
+                    println!("size: {} bytes ({})", r.size, human_size(r.size));
+                    println!("last modified: {}", r.last_modified.as_deref().unwrap_or("unknown"));
+                }
+            }
+            Ok(None) if !ranged => {
+                println!("file: {file}");
+                println!("exists: no");
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("build {n}: error: {e}"),
+        }
+    }
+    if ranged {
+        println!("{found} of {} build(s) contain {file}.", results.len());
+    }
+    if found == 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.2} {}", UNITS[unit]) }
+}
 /// Regenerate the CMS/CMS CW client file list from a local client directory.
 ///
 /// The output path may be an existing directory (or end with a path separator),

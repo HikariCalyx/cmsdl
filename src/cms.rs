@@ -2821,6 +2821,64 @@ fn compute_ranges(size: u64, segments: usize) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// Result of probing a single file on the download server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffResult {
+    /// File size in bytes.
+    pub size: u64,
+    /// `Last-Modified` header, when the server sent one.
+    pub last_modified: Option<String>,
+}
+
+/// Check whether `file` (e.g. `mxd/Data/Base/Base.wz`) exists on the download
+/// server for `build`/`version`, without downloading it.
+///
+/// The URL is derived from the configured host, the build number and the
+/// version alone (the client file list is not used). The file is requested
+/// with a one-byte range. Returns
+/// `Ok(None)` when the server answers 403/404.
+pub(crate) fn sniff_file(
+    agent: &ureq::Agent,
+    challenge: &str,
+    build: u32,
+    version: &str,
+    file: &str,
+) -> Result<Option<SniffResult>> {
+    // The base path and host follow a fixed pattern, so the build's file list
+    // is not needed.
+    let domain = config().download_host;
+    let base_path = format!("{}{build}", config().client_file_list_path_prefix);
+
+    let raw_path = file.trim().trim_start_matches(['/', '\\']).replace('/', "\\");
+    let forward = raw_path.replace('\\', "/");
+    let location = match forward.rfind('/') {
+        Some(i) => &forward[..=i],
+        None => "",
+    };
+    let path = format!(
+        "{base_path}/{location}{}",
+        obfuscated_file_name(version, &raw_path)
+    );
+
+    let url = build_signed_url_for_host(domain, challenge, get_current_utc8_time(), &path);
+    let resp = match agent.get(&url).set("Range", "bytes=0-0").call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(403, _)) | Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(anyhow!("request failed: {e}")),
+    };
+
+    let last_modified = resp.header("Last-Modified").map(str::to_owned);
+    let size = if resp.status() == 206 {
+        resp.header("Content-Range")
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    } else {
+        resp.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok())
+    }
+    .ok_or_else(|| anyhow!("server did not report the file size"))?;
+
+    Ok(Some(SniffResult { size, last_modified }))
+}
 /// Probe whether the server honours HTTP range requests for `url`.
 fn supports_ranges(url: &str, agent: &ureq::Agent) -> bool {
     match agent.get(url).set("Range", "bytes=0-0").call() {
