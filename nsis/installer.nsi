@@ -25,7 +25,7 @@ Unicode true
 !endif
 
 ; Version
-!define VERSION "4.0.3.2"
+!define VERSION "4.0.3.3"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client
@@ -642,7 +642,8 @@ variantShow:
     ${NSD_CreateDropList} 102u 10u 96u 46u ""
     Pop $ComboBuildMode
     ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_VERSION_DEFAULT)"
-    ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_LATEST)"
+    ;; Disable Latest Version option for CMS installer
+    ; ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_LATEST)"
     ${NSD_CB_AddString} $ComboBuildMode "$(STR_VARIANT_VERSION_SPECIFIC)"
     ${NSD_OnChange} $ComboBuildMode OnBuildModeChange
 
@@ -654,7 +655,8 @@ variantShow:
     ${NSD_CreateDropList} 102u 34u 96u 46u ""
     Pop $ComboBuildModeCW
     ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_VERSION_DEFAULT)"
-    ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_LATEST)"
+    ;; Disable Latest Version option for CMS installer
+    ; ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_LATEST)"
     ${NSD_CB_AddString} $ComboBuildModeCW "$(STR_VARIANT_VERSION_SPECIFIC)"
     ${NSD_OnChange} $ComboBuildModeCW OnBuildModeChangeCW
 
