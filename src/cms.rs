@@ -1508,12 +1508,22 @@ fn fetch_initial_client_number(agent: &ureq::Agent) -> Option<u32> {
 
 /// Extract the build number from the first (header) line of a file list.
 ///
-/// The header's first field is a URL whose final path segment is the build
-/// number, e.g. `https://.../apppc/961|5|0.0.0.9` -> `961`.
+/// The header's first field is a URL whose last path segment is the build
+/// number, e.g. `https://.../apppc/961|5|0.0.0.9` -> `961`. Newer lists append
+/// a 32-character hex token after the build, e.g.
+/// `https://.../apppc/1308/4363a694abeed0e406550ccd9eed3d85|791001093|0.0.0.55`,
+/// which is skipped.
 fn parse_client_number_from_header(contents: &str) -> Option<u32> {
     let header = contents.lines().find(|l| !l.trim().is_empty())?;
     let (_, base_path) = parse_header_location(header).ok()?;
-    base_path.rsplit('/').next()?.trim().parse().ok()
+    let mut segments = base_path.rsplit('/').map(str::trim);
+    let last = segments.next()?;
+    let is_token = last.len() == 32 && last.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_token {
+        segments.next()?.parse().ok()
+    } else {
+        last.parse().ok()
+    }
 }
 
 /// Parse the `last_client_version` value out of the INI contents.
@@ -3480,6 +3490,8 @@ mod tests {
                         mxd\\bdvid64.dll|8432048|02D3A68F0F7EE2DEFEE6C315DC2F873E\n";
         assert_eq!(parse_client_number_from_header(contents), Some(961));
         assert_eq!(parse_client_number_from_header(""), None);
+        let with_token = "https://mxdcclient.jijiagames.com/v3client/build/791001093/8859/apppc/1308/4363a694abeed0e406550ccd9eed3d85|791001093|0.0.0.55\nfile|1|AB\n";
+        assert_eq!(parse_client_number_from_header(with_token), Some(1308));
     }
 
     /// Create a scratch client directory for manifest-generation tests.
