@@ -70,6 +70,19 @@ jobs:
           path: ${{ matrix.artifact }}
           if-no-files-found: error
 
+      - name: Upload to GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          flag=""; [ "$PRERELEASE" = "true" ] && flag="--prerelease"
+          # Several jobs race to create the release; the losers just upload.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag $flag || true
+          gh release upload "$TAG" "${{ matrix.artifact }}" --repo "$GITHUB_REPOSITORY" --clobber
+
   # Universal-2 macOS binary (arm64 + x86_64).
   # Built on the macos-26 image, but `MACOSX_DEPLOYMENT_TARGET` pins the minimum
   # supported OS to macOS 11 so the binary still runs on macOS 11 and later.
@@ -108,6 +121,19 @@ jobs:
           name: cmsdl_darwin
           path: cmsdl_darwin
           if-no-files-found: error
+
+      - name: Upload to GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          flag=""; [ "$PRERELEASE" = "true" ] && flag="--prerelease"
+          # Several jobs race to create the release; the losers just upload.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag $flag || true
+          gh release upload "$TAG" cmsdl_darwin --repo "$GITHUB_REPOSITORY" --clobber
 
   # Build the Windows NSIS installer from the x86-64 binary.
   nsis-installer:
@@ -156,11 +182,26 @@ jobs:
           path: nsis/MapleStory*-installer*.exe
           if-no-files-found: error
 
-  # Attach all binaries to a GitHub Release when a tag is pushed.
+      - name: Upload to GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          flag=""; [ "$PRERELEASE" = "true" ] && flag="--prerelease"
+          # Several jobs race to create the release; the losers just upload.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag $flag || true
+          gh release upload "$TAG" nsis/MapleStory*-installer*.exe --repo "$GITHUB_REPOSITORY" --clobber
+
+  # GitHub release assets are uploaded by each job as soon as it finishes.
+  # This job mirrors whatever artifacts exist to Gitee once all jobs are done
+  # (even if some failed, e.g. the macOS runner being unavailable).
   release:
-    name: Release
+    name: Gitee mirror
     needs: [build, macos-universal, nsis-installer]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts
@@ -168,12 +209,6 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
-          prerelease: ${{ contains(github.ref_name, '-') }}
 
       - name: Publish Gitee release
         if: ${{ !contains(github.ref_name, '-') }} # Only publish to Gitee for non-prerelease tags (no hyphen in tag name).
