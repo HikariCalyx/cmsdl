@@ -22,6 +22,9 @@
 //! - `Component Based Servicing\PackagesPending` (one subkey per package) --
 //!   packages are staged and still have to be installed
 //!
+//! The two CBS markers are often left behind stale, so they only count when
+//! `%SystemRoot%\WinSxS\pending.xml` (queued servicing work) also exists.
+//!
 //! Run it with:
 //!
 //! ```text
@@ -50,7 +53,7 @@ fn main() {
 mod imp {
     use std::io::ErrorKind;
 
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::RegKey;
 
     const EXIT_FALSE: i32 = 0;
@@ -121,7 +124,7 @@ mod imp {
     /// Opens an HKLM subkey. `Ok(None)` means the key (and therefore its marker)
     /// is absent; `Err` means its state could not be read.
     fn open_key(key_path: &str) -> Result<Option<RegKey>, String> {
-        match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(key_path, KEY_READ) {
+        match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(key_path, KEY_READ | KEY_WOW64_64KEY) {
             Ok(key) => Ok(Some(key)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.to_string()),
@@ -164,17 +167,45 @@ mod imp {
         )
     }
 
+    /// `true` when `%SystemRoot%\WinSxS\pending.xml` exists, i.e. servicing work
+    /// is really queued for the next restart.
+    fn servicing_work_queued() -> bool {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        std::path::Path::new(&root)
+            .join("WinSxS")
+            .join("pending.xml")
+            .exists()
+    }
+
+    /// Downgrades a CBS probe to `Clear` (with a note) when pending.xml is absent.
+    fn require_queued_work(probe: Probe, name: &str) -> Probe {
+        match probe {
+            Probe::Set(_) if !servicing_work_queued() => {
+                eprintln!("  ignoring stale {name} (no WinSxS\\pending.xml)");
+                Probe::Clear
+            }
+            other => other,
+        }
+    }
+
     fn cbs_reboot_pending() -> Probe {
-        marker_exists(
-            CBS_KEY,
+        require_queued_work(
+            marker_exists(
+                CBS_KEY,
+                "RebootPending",
+                r"the Component Based Servicing\RebootPending marker is set",
+            ),
             "RebootPending",
-            r"the Component Based Servicing\RebootPending marker is set",
         )
     }
 
     /// `CBS\PackagesPending` holds one subkey per package the component store
     /// still has to finish installing.
     fn cbs_packages_pending() -> Probe {
+        require_queued_work(cbs_packages_probe(), "PackagesPending")
+    }
+
+    fn cbs_packages_probe() -> Probe {
         let key_path = format!(r"{CBS_KEY}\PackagesPending");
         match open_key(&key_path) {
             Err(err) => Probe::Unknown(err),

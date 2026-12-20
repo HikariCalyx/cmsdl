@@ -127,19 +127,43 @@ fn pending_markers() -> Vec<String> {
         Ok(false) => {}
         Err(err) => crate::plog!("windows update check: cannot read {REBOOT_REQUIRED}: {err}"),
     }
+    // The CBS markers are often left behind (stale) with nothing to do, e.g.
+    // after Store app or optional component servicing, so they only count
+    // when servicing work is really queued for the next boot (pending.xml).
+    let servicing_queued = servicing_work_queued();
     match registry_marker_exists(CBS_KEY, "RebootPending") {
-        Ok(true) => found.push(REBOOT_PENDING.to_string()),
+        Ok(true) if servicing_queued => found.push(REBOOT_PENDING.to_string()),
+        Ok(true) => crate::plog!(
+            "windows update check: ignoring stale {REBOOT_PENDING} (no WinSxS\\pending.xml)"
+        ),
         Ok(false) => {}
         Err(err) => crate::plog!("windows update check: cannot read {REBOOT_PENDING}: {err}"),
     }
     let packages_pending = format!(r"{CBS_KEY}\PackagesPending");
     match registry_subkey_count(&packages_pending) {
         Ok(0) => {}
-        Ok(count) => found.push(format!("{PACKAGES_PENDING} ({count} package(s))")),
+        Ok(count) if servicing_queued => {
+            found.push(format!("{PACKAGES_PENDING} ({count} package(s))"))
+        }
+        Ok(count) => crate::plog!(
+            "windows update check: ignoring stale {PACKAGES_PENDING} ({count} package(s), no WinSxS\\pending.xml)"
+        ),
         Err(err) => crate::plog!("windows update check: cannot read {PACKAGES_PENDING}: {err}"),
     }
 
     found
+}
+
+/// `true` when `%SystemRoot%\WinSxS\pending.xml` exists. Windows writes it when
+/// servicing operations are queued to complete on the next restart and deletes
+/// it afterwards.
+#[cfg(windows)]
+fn servicing_work_queued() -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::Path::new(&root)
+        .join("WinSxS")
+        .join("pending.xml")
+        .exists()
 }
 
 /// `Ok(true)` when a marker called `name` exists under `key_path`, `Ok(false)`
