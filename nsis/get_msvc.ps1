@@ -277,4 +277,46 @@ function Get-CountryCode-MapleStoryCN {
     return $countryCode
 }
 
+# QuickEdit makes the console freeze when the user clicks inside the window. Disable it while running, then restore it.
+function Set-QuickEdit {
+    param([bool]$Enable)
+
+    try {
+        if (-not ('ConsoleModeNative' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleModeNative {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+"@
+        }
+        $ENABLE_QUICK_EDIT_MODE = 0x0040
+        $ENABLE_EXTENDED_FLAGS = 0x0080
+        $handle = [ConsoleModeNative]::GetStdHandle(-10) # STD_INPUT_HANDLE
+        [uint32]$mode = 0
+        if (-not [ConsoleModeNative]::GetConsoleMode($handle, [ref]$mode)) {
+            return $null # Not a real console (e.g. redirected input)
+        }
+        $original = (($mode -band $ENABLE_QUICK_EDIT_MODE) -ne 0)
+        if ($Enable) {
+            $mode = $mode -bor $ENABLE_QUICK_EDIT_MODE -bor $ENABLE_EXTENDED_FLAGS
+        }
+        else {
+            $mode = ($mode -band (-bnot $ENABLE_QUICK_EDIT_MODE)) -bor $ENABLE_EXTENDED_FLAGS
+        }
+        [void][ConsoleModeNative]::SetConsoleMode($handle, [uint32]$mode)
+        return $original
+    }
+    catch {
+        return $null
+    }
+}
+
+[void](Set-QuickEdit -Enable $false)
 Main

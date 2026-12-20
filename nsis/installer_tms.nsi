@@ -21,7 +21,7 @@ ${StrLoc}
 ${StrTrimNewLines}
 
 ; Version
-!define VERSION "6.0.3.3"
+!define VERSION "6.0.3.4"
 
 ; Windows 10 builds older than this (19041 = version 2004, e.g. 14393 = 1607)
 ; only get a non-blocking warning: they are out of support and the game client
