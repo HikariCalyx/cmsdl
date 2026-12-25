@@ -129,6 +129,7 @@ LangString STR_DOWNLOAD_FAILED ${LANG_ENGLISH} "Game file download failed with e
 LangString STR_PATCH_FAILED ${LANG_ENGLISH} "Game update failed with error code $0."
 LangString STR_MSVC_FAILED ${LANG_ENGLISH} "MSVC runtime installation failed with error code $0."
 LangString STR_MSVC_MISSING ${LANG_ENGLISH} "The Microsoft Visual C++ runtime (VCRUNTIME140.dll) is missing. It will be installed now, then the previous operation will be retried.$\n$\nAfter you click OK, please grant the UAC permission request (if available), and do not close the upcoming PowerShell window."
+LangString STR_MSVC_OUTDATED ${LANG_ENGLISH} "The installed Microsoft Visual C++ runtime is outdated. It will be updated now, then the previous operation will be retried.$\n$\nAfter you click OK, please grant the UAC permission request (if available), and do not close the upcoming PowerShell window."
 LangString STR_SHORTCUT_FAILED ${LANG_ENGLISH} "Shortcut creation failed with error code $0."
 LangString STR_LAUNCH_PROMPT ${LANG_ENGLISH} "Installation completed. Would you like to launch the game now?"
 LangString STR_UNSUPPORTED_OS ${LANG_ENGLISH} "This application requires Windows 10 or later on x64 architecture.$\nYour system does not meet the requirements."
@@ -186,6 +187,7 @@ LangString STR_DOWNLOAD_FAILED ${LANG_TRADCHINESE} "遊戲檔案下載失敗，�
 LangString STR_PATCH_FAILED ${LANG_TRADCHINESE} "遊戲更新失敗，錯誤代碼：$0。"
 LangString STR_MSVC_FAILED ${LANG_TRADCHINESE} "MSVC 運行時安裝失敗，錯誤代碼：$0。"
 LangString STR_MSVC_MISSING ${LANG_TRADCHINESE} "缺少 Microsoft Visual C++ 執行階段（VCRUNTIME140.dll）。現在將自動安裝執行階段，然後重試先前的操作。$\n$\n點擊「確定」後，請允許 UAC 權限請求（如有），並請勿關閉即將開啟的 PowerShell 視窗。"
+LangString STR_MSVC_OUTDATED ${LANG_TRADCHINESE} "已安裝的 Microsoft Visual C++ 執行階段版本過舊。現在將自動更新執行階段，然後重試先前的操作。$\n$\n點擊「確定」後，請允許 UAC 權限請求（如有），並請勿關閉即將開啟的 PowerShell 視窗。"
 LangString STR_SHORTCUT_FAILED ${LANG_TRADCHINESE} "創建捷徑失敗，錯誤代碼：$0。"
 LangString STR_LAUNCH_PROMPT ${LANG_TRADCHINESE} "安裝完成。您要立即啟動遊戲嗎？"
 LangString STR_UNSUPPORTED_OS ${LANG_TRADCHINESE} "此程式需要 Windows 10 或更高版本（64位元）。$\n請升級作業系統後再使用。"
@@ -396,25 +398,48 @@ Function InstallMsvcRuntime
   Pop $R0
 FunctionEnd
 
-; Verify that the freshly extracted cmsdl.exe can start. If Windows reports a
-; missing DLL (e.g. VCRUNTIME140.dll), install the Microsoft Visual C++ runtime
-; and retry the same command, so the rest of the operation can proceed.
+; Run update_vcredist.ps1 (version + signature check of the VC++ v14 x64
+; runtime). Pushes its exit code on the stack: 0 = OK, 1 = missing/invalid,
+; 2 = too old. Anything else (e.g. "error") also means the check failed.
+Function CheckVcRuntime
+  Push $R0
+  Push $R1
+
+  StrCpy $R1 $OUTDIR
+  SetOutPath "$TEMP"
+  File "..\nsis\update_vcredist.ps1"
+  SetOutPath "$R1"
+
+  ${DisableX64FSRedirection}
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$TEMP\update_vcredist.ps1"'
+  ${EnableX64FSRedirection}
+  Pop $R0
+
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+; Make sure the Microsoft Visual C++ v14 x64 runtime is present, recent enough
+; and validly signed. When update_vcredist.ps1 does not return 0, install the
+; runtime with get_msvc.ps1 and run the same check again.
 Function EnsureCmsdlRuntime
   Push $R0
 
-  nsExec::Exec '"$INSTDIR\cmsdl.exe" --version'
+  Call CheckVcRuntime
   Pop $R0
-  ${If} $R0 == "${STATUS_DLL_NOT_FOUND}"
-  ${OrIf} $R0 == "${STATUS_DLL_NOT_FOUND_ALT}"
-    MessageBox MB_OK|MB_ICONINFORMATION "$(STR_MSVC_MISSING)" /SD IDOK
+  ${If} $R0 != "0"
+    ${If} $R0 == "2"
+      MessageBox MB_OK|MB_ICONINFORMATION "$(STR_MSVC_OUTDATED)" /SD IDOK
+    ${Else}
+      MessageBox MB_OK|MB_ICONINFORMATION "$(STR_MSVC_MISSING)" /SD IDOK
+    ${EndIf}
     Call InstallMsvcRuntime
     StrCmp $0 "0" +3
       MessageBox MB_ICONSTOP "$(STR_MSVC_FAILED)"
       Abort
-    nsExec::Exec '"$INSTDIR\cmsdl.exe" --version'
+    Call CheckVcRuntime
     Pop $R0
-    ${If} $R0 == "${STATUS_DLL_NOT_FOUND}"
-    ${OrIf} $R0 == "${STATUS_DLL_NOT_FOUND_ALT}"
+    ${If} $R0 != "0"
       MessageBox MB_ICONSTOP "$(STR_MSVC_FAILED)"
       Abort
     ${EndIf}
