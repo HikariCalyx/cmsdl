@@ -210,6 +210,8 @@ LangString STR_UPGRADE_NO_PATCH ${LANG_ENGLISH} "No patches cannot be found. Wou
 LangString STR_UPGRADE_TOO_LARGE ${LANG_ENGLISH} "Patch files required to latest version are larger than latest client, we recommend a reinstallation. Would you like to reinstall? "
 LangString STR_UPGRADE_NO_CLIENT ${LANG_ENGLISH} "No valid client data can be found. Would you like to reinstall the latest version of game? "
 LangString STR_UPGRADE_RETRY ${LANG_ENGLISH} "Unable to get latest patch info. Would you like to retry?"
+LangString STR_DAOYU_ENABLE_PROMPT ${LANG_ENGLISH} "Would you like to enable the usage of Daoyu PC app?$\nYou'll be able to use Daoyu PC app (requires manual installation) to login to account.$\n$\nPlease confirm UAC prompt when requested."
+LangString STR_DAOYU_ENABLE_RETRY ${LANG_ENGLISH} "Daoyu PC app could not be enabled (administrator privileges required). Would you like to retry?"
 
 ; ============================================================================
 ; Language Strings - Simplified Chinese
@@ -278,6 +280,8 @@ LangString STR_UPGRADE_NO_PATCH ${LANG_SIMPCHINESE} "未找到可用的补丁。
 LangString STR_UPGRADE_TOO_LARGE ${LANG_SIMPCHINESE} "升级到最新版本所需的补丁文件比最新客户端更大，我们建议重新安装。是否要重新安装？"
 LangString STR_UPGRADE_NO_CLIENT ${LANG_SIMPCHINESE} "未找到有效的客户端数据。是否要重新安装最新版本的游戏？"
 LangString STR_UPGRADE_RETRY ${LANG_SIMPCHINESE} "无法获取最新的补丁信息。是否要重试？"
+LangString STR_DAOYU_ENABLE_PROMPT ${LANG_SIMPCHINESE} "是否要启用叨鱼 PC 客户端？$\n启用完成后，您就可以通过叨鱼 PC 客户端（仍需您手动安装）登录账号。$\n$\n出现 UAC 提示时请点击确认。"
+LangString STR_DAOYU_ENABLE_RETRY ${LANG_SIMPCHINESE} "无法启用叨鱼 PC 客户端（需要管理员权限）。您要重试吗？"
 
 ; ============================================================================
 ; Installer Attributes
@@ -1510,7 +1514,7 @@ Section "Install"
 
     ; Run the filtered download to restore the SDO files.
     DetailPrint "Fixing SDOLogin error..."
-    ExecWait '"$INSTDIR\cmsdl.exe" cms --download "$INSTDIR" --filter="SDO"$NoGuiFlag$CloseFlag' $0
+    ExecWait '"$INSTDIR\cmsdl.exe" cms --download "$INSTDIR" --filter="SDO"$NoGuiFlag$CloseFlag --build default' $0
     StrCmp $0 "0" sdoDone
       MessageBox MB_ICONSTOP "$(STR_FIX_SDOLOGIN_FAILED)"
       Abort
@@ -1593,6 +1597,31 @@ Section "Install"
     Delete "$COMMONDESKTOP\冒险岛.lnk"
 
   sectionDone:
+
+  ; ----------------------------------------------------------------------
+  ; OPTIONAL: Enable Daoyu PC app (install / update / fix SDOLogin modes)
+  ; ----------------------------------------------------------------------
+  StrCmp $InstallMode "1" daoyuAsk
+  StrCmp $InstallMode "2" daoyuAsk
+  StrCmp $InstallMode "5" daoyuAsk
+  Goto daoyuDone
+
+  daoyuAsk:
+    MessageBox MB_YESNO|MB_ICONQUESTION "$(STR_DAOYU_ENABLE_PROMPT)" /SD IDNO IDYES daoyuEnable
+    Goto daoyuDone
+
+  daoyuEnable:
+    SetOutPath "$TEMP"
+    File "..\nsis\enable_daoyu_pc.ps1"
+    ${DisableX64FSRedirection}
+    daoyuRetry:
+    ExecWait 'powershell.exe -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -Wait -ArgumentList @(\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"$TEMP\enable_daoyu_pc.ps1\",\"-InstallDir\",\"$INSTDIR\")"' $0
+    StrCmp $0 "0" daoyuEnabled
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(STR_DAOYU_ENABLE_RETRY)" IDRETRY daoyuRetry
+    daoyuEnabled:
+    ${EnableX64FSRedirection}
+
+  daoyuDone:
 
 SectionEnd
 
